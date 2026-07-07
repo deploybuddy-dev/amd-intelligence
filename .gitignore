@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# DeployBuddy runtime (DO NOT COMMIT user data)
+.deploybuddy/
+*.deploybuddy.log
+
+# Temp files
+*.tmp
+*.bak
