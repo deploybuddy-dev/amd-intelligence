@@ -1,0 +1,50 @@
+# =============================================================================
+# DeployBuddy Intelligence — Python Requirements
+# =============================================================================
+# Install with:  pip install -r requirements.txt
+#
+# Tested on Python 3.11+. Should work on 3.10+ for most dependencies.
+# Pinned to known-good versions as of 2026-07-07.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Core (required for all scripts)
+# -----------------------------------------------------------------------------
+
+# PyYAML — used by audit script for frontmatter validation
+PyYAML>=6.0,<7.0
+
+# Standard library only for most scripts (json, subprocess, pathlib, etc.)
+# No other core deps needed for the basic Intel flow.
+
+
+# -----------------------------------------------------------------------------
+# LLM integration (optional, only for real LLM mode --no-mock)
+# -----------------------------------------------------------------------------
+
+# Hermes desktop embeds its own model; these are for connecting to external LLMs.
+# Uncomment if you wire DeployBuddy to a real LLM API.
+
+# google-generativeai>=0.5.0   # Google Gemini
+# openai>=1.30.0              # OpenAI / OpenAI-compatible APIs
+# anthropic>=0.20.0          # Anthropic Claude
+
+
+# -----------------------------------------------------------------------------
+# PDF parsing (only for PRD ingestion, optional)
+# -----------------------------------------------------------------------------
+
+# pymupdf>=1.24.0   # Used by test scripts to read PRD PDFs
+
+# pdfplumber>=0.10.0  # Alternative PDF parser
+
+
+# -----------------------------------------------------------------------------
+# Development / Testing (optional)
+# -----------------------------------------------------------------------------
+
+# pytest>=8.0.0
+# pytest-cov>=4.1.0
+# mypy>=1.8.0
+# ruff>=0.3.0
