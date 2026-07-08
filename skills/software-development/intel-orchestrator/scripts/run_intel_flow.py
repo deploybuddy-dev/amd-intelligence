@@ -624,18 +624,52 @@ Use Bahasa Indonesia for chat_response. 3-5 paragraphs, practical tone.
 # === Step 4: LLM Core (Hermes) ===
 
 def call_llm(prompt: dict, use_mock: bool = True) -> dict:
-    """Call Hermes LLM. Falls back to mock for offline / CI runs."""
-    if use_mock or not _hermes_available():
+    """
+    Call LLM. Default: mock. With --no-mock, try Groq first.
+    """
+    if use_mock or not _groq_available():
         return _mock_llm_response(prompt)
-    # Real LLM call would go here. Hermes is a desktop app; LLM is invoked
-    # via the chat session, not via API. This script is the local runner
-    # that can be invoked from a chat session.
-    return _mock_llm_response(prompt)
+    # Real LLM via Groq
+    try:
+        return _groq_llm_response(prompt)
+    except Exception as e:
+        # If Groq fails for any reason, fall back to mock with a warning
+        _log(f"Groq LLM call failed ({type(e).__name__}: {e}), falling back to mock")
+        return _mock_llm_response(prompt)
+
+
+def _groq_available() -> bool:
+    """Check if Groq is configured (env var set)."""
+    return bool(os.environ.get("GROQ_API_KEY", "").strip())
+
+
+def _groq_llm_response(prompt: dict) -> dict:
+    """Call Groq and parse response into Structured Response."""
+    import sys as _sys
+    # groq-llm-client skill path (corrected)
+    home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
+    groq_skill = home / "AppData/Local/hermes/profiles/amd/skills/software-development/groq-llm-client/scripts"
+    if not groq_skill.exists():
+        raise RuntimeError(f"groq-llm-client skill not found at {groq_skill}")
+    _sys.path.insert(0, str(groq_skill))
+    try:
+        import groq_client
+        raw = groq_client.groq_chat_completion(
+            system_prompt=prompt["system_prompt"],
+            user_prompt=prompt["user_prompt"],
+        )
+        structured = groq_client.parse_blueprint_response(raw)
+        _log(f"Groq LLM response: {list(structured.keys())}")
+        return structured
+    finally:
+        # Clean up import
+        if "groq_client" in _sys.modules:
+            del _sys.modules["groq_client"]
 
 
 def _hermes_available() -> bool:
     """Heuristic — actual LLM call happens in chat, not standalone."""
-    return False  # Standalone script always uses mock
+    return False  # Standalone script always uses mock (or Groq via --no-mock)
 
 
 def _mock_llm_response(prompt: dict) -> dict:
@@ -980,6 +1014,114 @@ def load_latest_blueprint() -> dict | None:
     return None
 
 
+# === Chat mode (general Q&A, no Blueprint generated) ===
+
+def _run_chat_mode(args, user_prompt: str = "") -> dict:
+    """
+    Chat mode: respond to user question without generating Blueprint.
+    Uses LLM (Groq) if available, otherwise returns a friendly default response.
+    """
+    user_prompt = user_prompt or (args.prompt or "halo").strip()
+    _log(f"=== CHAT MODE ===")
+    _log(f"User prompt: {user_prompt}")
+
+    # Try Groq first
+    if not args.no_mock and not _groq_available():
+        # Fall back to rule-based friendly response
+        response = _mock_chat_response(user_prompt)
+    else:
+        try:
+            import sys as _sys
+            from pathlib import Path
+            home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
+            groq_skill = home / "AppData/Local/hermes/profiles/amd/skills/software-development/groq-llm-client/scripts"
+            if not groq_skill.exists():
+                response = _mock_chat_response(user_prompt)
+            else:
+                _sys.path.insert(0, str(groq_skill))
+                import groq_client
+                system_prompt = (
+                    "Kamu adalah DeployBuddy Intelligence, AI deployment assistant yang helpful dan santai. "
+                    "User ajak ngobrol (bukan minta deploy). Jawab dalam Bahasa Indonesia, 2-3 paragraf max, "
+                    "dengan nada ramah dan informatif. Kalau user tanya sesuatu yang kamu bisa bantu "
+                    "(misal 'apa itu Vercel'), jawablah. Kalau user sebenarnya ingin deploy, ingatkan "
+                    "mereka pakai command: python scripts/run_intel_flow.py --local /path/to/repo"
+                )
+                raw = groq_client.groq_chat_completion(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=0.7,
+                )
+                response = raw
+        except Exception as e:
+            _log(f"Groq chat failed: {e}, falling back to mock")
+            response = _mock_chat_response(user_prompt)
+
+    _log(f"Chat response: {response[:100]}...")
+    print(f"\n{'='*70}")
+    print(f"💬 CHAT MODE (no Blueprint generated)")
+    print(f"{'='*70}")
+    print(f"\n{response}\n")
+    print(f"{'='*70}")
+    print(f"💡 Mau deploy? Pakai: python scripts/run_intel_flow.py --local /path/to/repo")
+    print(f"   Atau: --mode deploy (paksa deploy flow)")
+    print(f"   Atau: --mode chat (paksa chat only)")
+    print(f"{'='*70}")
+
+    return {"ok": True, "mode": "chat", "user_prompt": user_prompt, "response": response}
+
+
+def _mock_chat_response(user_prompt: str) -> str:
+    """Friendly chat response when no LLM available."""
+    p = user_prompt.lower()
+    if "halo" in p or "hi" in p or "hello" in p:
+        return (
+            "Halo! 👋 Saya DeployBuddy Intelligence, AI deployment assistant.\n\n"
+            "Saya bisa bantu kamu untuk:\n"
+            "• **Mendeteksi stack** aplikasi kamu (Next.js, Go, Python, dll)\n"
+            "• **Merekomendasikan provider** deployment (Vercel, Render, Railway, dll)\n"
+            "• **Generate Blueprint** JSON yang siap dijalankan\n"
+            "• **Auto-deploy** ke Deployer (kalau kamu mau)\n\n"
+            "Kalau kamu sudah punya repo, coba jalanin:\n"
+            "```bash\npython scripts/run_intel_flow.py --local /path/to/repo --auto-deploy\n```\n\n"
+            "Kalau mau tanya lebih lanjut, silakan! 😊"
+        )
+    elif "apa itu" in p or "what is" in p or "jelaskan" in p or "explain" in p:
+        # Extract the subject
+        subject = p.replace("apa itu", "").replace("what is", "").replace("jelaskan", "").replace("explain", "").strip(" ?")
+        return (
+            f"Soal '{subject}' — saya bisa kasih overview singkat.\n\n"
+            f"DeployBuddy Intelligence adalah AI yang bantu kamu deploy aplikasi ke cloud. "
+            f"Saya detect stack dari repo, recommend provider yang cocok, generate Blueprint JSON, "
+            f"dan (kalau kamu mau) trigger auto-deploy via Deploy Agent.\n\n"
+            f"Kalau pertanyaan kamu spesifik soal deployment, coba kasih saya detail lebih: "
+            f"stack apa, target user di mana, budget berapa. Atau kalau mau langsung deploy, "
+            f"kasih tau path ke repo kamu."
+        )
+    elif "bandingkan" in p or "compare" in p:
+        return (
+            "Saya bisa bantu bandingkan provider! Contohnya:\n\n"
+            "• **Vercel** vs **Netlify**: Vercel lebih cocok untuk Next.js, Netlify untuk static site\n"
+            "• **Render** vs **Railway**: dua-duanya bagus untuk backend, Render punya free tier permanent\n"
+            "• **Neon** vs **Supabase**: dua-duanya Postgres, Supabase punya auth + storage bonus\n\n"
+            "Bilang saya stack dan budget kamu, saya kasih recommendation spesifik!"
+        )
+    elif "?" in user_prompt or "?" in p:
+        return (
+            "Pertanyaan yang bagus! Tapi saya lebih kuat kalau kamu kasih context.\n\n"
+            "Misalnya: 'apakah Vercel support WebSocket?' atau 'gimana cara deploy monorepo?'\n\n"
+            "Saya akan jawab dengan pengalaman dari 14 provider yang saya tahu. "
+            "Atau kalau mau langsung, jalanin: `python scripts/run_intel_flow.py --local .`"
+        )
+    else:
+        return (
+            f"Saya dengar kamu bilang: '{user_prompt}'\n\n"
+            f"Saya bisa membantu deployment planning (cek repo kamu), atau jawab pertanyaan "
+            f"tentang cloud provider. Untuk yang pertama, pakai command `run_intel_flow.py --local <repo>`. "
+            f"Untuk yang kedua, silakan tanya spesifik."
+        )
+
+
 # === Orchestrator ===
 
 def _generate_deployment_spec(blueprint: dict) -> dict | None:
@@ -1112,19 +1254,46 @@ def main() -> int:
     p.add_argument("--follow-up", action="store_true", help="Load previous blueprint for delta")
     p.add_argument("--no-mock", action="store_true", help="Disable mock LLM (real LLM only in chat)")
     p.add_argument("--auto-deploy", action="store_true", help="Generate deployment-executor spec after Blueprint saves (PRD P5 Flow B)")
+    p.add_argument("--mode", choices=["auto", "deploy", "chat"], default="auto",
+                   help="Intent mode: 'auto' (rule-based + LLM), 'deploy' (force Blueprint flow), 'chat' (general Q&A, no Blueprint)")
+    p.add_argument("--prompt", help="User prompt for intent classification (used in --mode auto or --mode chat)")
     p.add_argument("--json", action="store_true", help="Output JSON only")
     args = p.parse_args()
 
-    if not args.repo and not args.local:
-        p.error("Either --repo URL or --local path is required")
+    if not args.repo and not args.local and args.mode != "chat":
+        p.error("Either --repo URL or --local path is required (or use --mode chat)")
 
     try:
-        result = run(
-            repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
-            region=args.region, geography=args.geography,
-            follow_up=args.follow_up, use_mock=not args.no_mock,
-            auto_deploy=args.auto_deploy,
-        )
+        # Determine intent (chat vs deploy)
+        if args.mode == "chat":
+            result = _run_chat_mode(args)
+            return 0 if result.get("ok") else 1
+        elif args.mode == "deploy":
+            # Force deploy flow
+            result = run(repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
+                         region=args.region, geography=args.geography,
+                         follow_up=args.follow_up, use_mock=not args.no_mock,
+                         auto_deploy=args.auto_deploy)
+        else:
+            # auto mode: classify first
+            from intent_classifier import classify_intent_rule_based
+            user_prompt = (args.prompt or "deploy this project").strip() if hasattr(args, 'prompt') else "deploy"
+            # Use repo URL or path as the prompt if no explicit prompt given
+            if not user_prompt or user_prompt == "deploy this project":
+                if args.repo:
+                    user_prompt = f"deploy {args.repo}"
+                elif args.local:
+                    user_prompt = f"deploy {args.local}"
+            intent = classify_intent_rule_based(user_prompt)
+            if intent == "chat":
+                _log(f"Intent detected: chat (user_prompt='{user_prompt}')")
+                result = _run_chat_mode(args, user_prompt=user_prompt)
+            else:
+                _log(f"Intent detected: deploy (user_prompt='{user_prompt}')")
+                result = run(repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
+                             region=args.region, geography=args.geography,
+                             follow_up=args.follow_up, use_mock=not args.no_mock,
+                             auto_deploy=args.auto_deploy)
     except Exception:
         traceback.print_exc()
         return 2

@@ -112,6 +112,30 @@ disclosure. The combinations below are FATAL unless the matching
 | `django` (with celery workers) | Same — long-running worker not serverless-friendly |
 | `websocket` server (any) | **NEVER** `serverless` without WebSocket-capable provider (CF Workers, Vercel edge, Cloud Run with session affinity) AND explicit risk note |
 | `ml-inference` / model serving | **NEVER** `serverless` without GPU support note (Lambda/Workers no GPU, Cloud Run CPU-only) |
+| `ai-inference` / LLM serving | Same as `ml-inference` — GPU required, no Lambda/Workers/Cloud Run free tier GPU |
+
+**Implementation note (from real-world test):** The validator must check
+the *complete* long-running set, including the Go framework
+fingerprints (`gin`, `echo`, `fiber`, `chi`) which imply the `golang`
+runtime. The full set in code is:
+
+```python
+LONG_RUNNING_STACKS = {
+    "golang", "spring-boot", "rails", "django",
+    "websocket", "ml-inference", "ai-inference",
+}
+GO_FRAMEWORKS = {"gin", "echo", "fiber", "chi"}
+# long_running = has_go_or_jvm_or_ruby_or_python_worker
+#             or bool(set(stack) & LONG_RUNNING_STACKS)
+```
+
+The **risk-note escape pattern** (regex applied to `risk_notes[]` to
+allow serverless for these stacks) must include:
+`timeout|limit|long|gpu|constraint|stateful`. Without "gpu" in the
+pattern, an LLM explaining "ML inference needs GPU; serverless
+platforms have GPU constraints" gets rejected. Without "stateful",
+"WebSocket on serverless: needs stateful session affinity" gets
+rejected.
 
 If `architecture: "kubernetes"` is chosen but `target_ccu < 100` and
 `expected_budget < $200`, **WARN** (not FATAL) — almost always
@@ -292,6 +316,27 @@ Input Blueprint (serverless + Go + no risk note) → output:
    limited regions, Fly.io's region codes are city slugs. The
    `INCONSISTENT_REGION` check exists for a reason.
 
+7. **Risk-note regex too narrow.** The escape-hatch that lets
+   long-running stacks use `serverless` requires the `risk_notes`
+   text to contain certain keywords. If the regex only matches
+   `timeout|limit|long`, a legitimate note like "ML inference needs
+   GPU; serverless platforms have GPU constraints" gets
+   rejected because "GPU" isn't in the pattern. **The full pattern
+   should be:** `timeout|limit|long|gpu|constraint|stateful`. Add
+   new keywords whenever a new stack type wants to opt-in via
+   risk-note disclosure.
+
+8. **Mock LLM emits colliding blueprint_ids.** If the mock LLM
+   generates IDs with second-precision timestamps (e.g.
+   `bp_20260707_102344`), two consecutive runs in the same second
+   produce the **same** ID, which the persistence layer treats as
+   supersede (not as a new entry) — even if the content is different.
+   The mock must use **microsecond precision** plus a
+   collision-counter suffix (`-2`, `-3` when `bp_20260707_102344_776073.json`
+   already exists). Real LLM IDs have UUID-like randomness so this
+   only affects mocks, but the persistence layer should always
+   detect collision regardless.
+
 ## Verification Checklist
 
 - [ ] All 23 required field paths checked.
@@ -304,6 +349,10 @@ Input Blueprint (serverless + Go + no risk note) → output:
 - [ ] `ready_for_deploy_agent: true` only on PASS.
 - [ ] Validator NEVER throws — every error path returns a structured
       result with the offending field and remediation hint.
+
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
 
 ## Hand-off
 
@@ -397,8 +446,7 @@ run before this one):
   failures back here.
 - **`cloud-provider-matrix`** — populates `provider_comparison[]` and
   `recommendation.region`. Rule 2b + §3 region check depend on this.
-- **`finops-cost-estimator`** — populates `cost_estimation` components
-  and `total_monthly_estimate`. §3 sum-mismatch check depends on this.
+- **`finops-cost-estimator`** — populates `cost_estimation` components (does **not** fabricate values) and `total_monthly_estimate`. §3 sum-mismatch check depends on this.
 - **`iac-config-generator`** — populates `deployment_config_refs[]`.
   §3 fabricated-paths check depends on this.
 
