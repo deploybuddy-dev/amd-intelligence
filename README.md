@@ -122,6 +122,53 @@ python scripts/run_intel_flow.py \
   --no-mock
 ```
 
+## Intel → Deployer integration
+
+Intel produces a high-level Blueprint (decision-oriented). Deployer
+expects an executable schema (services[]/dependsOn/apiKeys). The bridge
+between them is `deployer-blueprint-shaper` (see
+`docs/INTEL_TO_DEPLOYER_HANDOFF.md` for the full contract).
+
+Quick command to push a Blueprint to Deployer:
+
+```bash
+python scripts/shape_and_deploy.py \
+  --blueprint ~/.deploybuddy/blueprints/bp_xxx.json \
+  --repo https://github.com/me/myapp \
+  --save --post
+```
+
+## Chat mode
+
+The orchestrator supports a chat mode that does NOT generate a Blueprint.
+Use this for general questions:
+
+```bash
+python scripts/run_intel_flow.py \
+  --mode chat \
+  --prompt "apa itu Vercel?"
+```
+
+Auto-detection (default): if the prompt contains deploy keywords
+("deploy", "jalankan", etc.), Intel runs the full Blueprint flow.
+Otherwise, it responds in chat mode.
+
+## Real LLM (Groq)
+
+Intel uses a deterministic mock by default. To use a real LLM:
+
+```bash
+export GROQ_API_KEY="gsk_..."
+python scripts/run_intel_flow.py \
+  --mode auto \
+  --local /path/to/repo \
+  --no-mock
+```
+
+The `groq-llm-client` skill wraps Groq's OpenAI-compatible API. If
+Groq fails (auth error, rate limit, etc.), Intel falls back to the
+mock automatically.
+
 ## Test status
 
 47 test scenarios verified: 8 P0 (critical), 9 P1 (important), 9 P2 (nice-to-have),

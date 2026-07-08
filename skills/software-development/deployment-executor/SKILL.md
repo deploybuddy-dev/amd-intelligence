@@ -1,6 +1,6 @@
 ---
 name: deployment-executor
-description: Use when DeployBuddy Intelligence has a validated Blueprint and the user has agreed to auto-deploy. Generates executable deployment specs (HTTP API call, CLI command, OR Python SDK snippet) per provider — Vercel, Railway, Render, Fly.io, Cloudflare, AWS, GCP, DO, Hetzner. Output is JSON with auth requirements, env vars, and the exact request body or command, ready for the Deploy Agent or OS-level execution.
+description: Use when DeployBuddy Intelligence has a validated Blueprint and the user has agreed to auto-deploy. Generates executable deployment specs (HTTP API call, CLI command, OR Python SDK snippet) per provider — Vercel, Netlify, Render, Railway, Fly.io, Cloudflare, AWS, GCP, DO, Hetzner, Azure, Neon, Supabase, Modal. Output is JSON with auth requirements, env vars, and the exact request body or command, ready for the Deploy Agent or OS-level execution. For a tighter contract with the specific Go-based Deployer service in this repo, use `deployer-blueprint-shaper` instead — that one emits the exact schema the Deployer HTTP API at /api/deployments expects.
 version: 1.0.0
 author: DeployBuddy Intelligence
 license: MIT
@@ -8,7 +8,7 @@ platforms: [linux, macos, windows]
 metadata:
   hermes:
     tags: [deploybuddy, deployment-executor, push-api, sdk, cli, rest-api, executable-spec]
-    related_skills: [intel-orchestrator, iac-config-generator, blueprint-validator, blueprint-persistence, prompt-composer, stack-detector]
+    related_skills: [intel-orchestrator, iac-config-generator, blueprint-validator, blueprint-persistence, prompt-composer, stack-detector, deployer-blueprint-shaper]
 ---
 
 # Deployment Executor — Executable Spec Generator
@@ -53,6 +53,13 @@ Per `PRD-OTWWISUDA.pdf` page 5 (Flow B):
   to redeploy.
 - The Deploy Agent requests a concrete spec (not just a high-level
   Blueprint) to start execution.
+
+**For the specific Deployer Go service in `deployer/`, use the
+sibling skill `deployer-blueprint-shaper` instead.** That skill
+emits the exact `DeploymentRequest` schema the Go service expects
+and POSTs to `/api/deployments`. This skill (`deployment-executor`)
+is the **generic** emitter — useful for human readers, for any
+non-Deployer consumer, or as a debugging aid.
 
 **Don't use for:** generating config files (use
 `iac-config-generator`), validating Blueprints (use
@@ -150,7 +157,9 @@ Vault / AWS KMS).
 
 ## Provider specs (the actual reference data)
 
-The skill embeds per-provider reference for **10 providers**. For each:
+The skill embeds per-provider reference for **14 providers** (10 original
++ 4 added in the Tier 1 expansion to align with Deployer's 7-provider
+set: Netlify, Neon, Supabase, Modal). For each:
 
 - Auth scheme + env var name
 - 3 deploy methods (API / CLI / SDK)
@@ -167,8 +176,12 @@ Quick reference (env-var + method):
 | Provider | Auth env var | Default method | API base |
 |---|---|---|---|
 | **Vercel** | `VERCEL_TOKEN` | `rest_api` | `https://api.vercel.com` |
-| **Railway** | `RAILWAY_TOKEN` | `graphql` | `https://backboard.railway.com/graphql/v2` |
+| **Netlify** | `NETLIFY_TOKEN` | `rest_api` | `https://api.netlify.com/api/v1` |
 | **Render** | `RENDER_API_KEY` | `rest_api` | `https://api.render.com/v1` |
+| **Railway** | `RAILWAY_TOKEN` | `graphql` | `https://backboard.railway.com/graphql/v2` |
+| **Neon** | `NEON_API_KEY` | `rest_api` | `https://console.neon.tech/api/v2` |
+| **Supabase** | `SUPABASE_ACCESS_TOKEN` | `rest_api` | `https://api.supabase.com/v1` |
+| **Modal** | `MODAL_TOKEN_ID`+`MODAL_TOKEN_SECRET` | `cli` (modal) | `https://api.modal.com/v1` |
 | **Fly.io** | `FLY_API_TOKEN` | `cli` (flyctl) | `https://api.fly.io` |
 | **Cloudflare Pages+Workers** | `CLOUDFLARE_API_TOKEN` | `rest_api` | `https://api.cloudflare.com/client/v4` |
 | **AWS (ECS/App Runner)** | `AWS_ACCESS_KEY_ID`+`AWS_SECRET_ACCESS_KEY` | `cli` (aws) | per-service |
@@ -179,7 +192,7 @@ Quick reference (env-var + method):
 
 ## How the spec is consumed
 
-### By the Deploy Agent (primary use case)
+### By the generic "executable spec" reader
 
 ```python
 # Pseudocode
@@ -196,6 +209,22 @@ if spec["deploy_method"] == "rest_api":
 elif spec["deploy_method"] == "cli":
     run_subprocess(spec["cli"]["command"], env=inject_secrets())
 ```
+
+### By the specific Deployer service in this repo
+
+The Go-based Deployer in `deployer/src/` does **not** consume this
+spec directly — it has its own schema. To bridge Intel → Deployer, use
+the sibling skill **`deployer-blueprint-shaper`**, which:
+
+1. Calls `shape(blueprint)` to convert Intel BP → Deployer's
+   `DeploymentRequest` schema (services[]/apiKeys/dependsOn).
+2. POSTs to `DEPLOYER_URL/api/deployments`.
+
+`deployment-executor` (this skill) is the **generic** spec emitter —
+useful for human readers, for any system that can consume REST/CLI/SDK,
+or as a debugging aid. `deployer-blueprint-shaper` is the
+**specific** Go-Deployer bridge. They are complementary, not
+replacements for each other.
 
 ### By the OS directly (per PRD P5 "meminta OS untuk menjalankan")
 
@@ -282,6 +311,10 @@ dynamically based on the Blueprint's `recommendation.primary_provider`.
 - [ ] `estimated_duration_seconds` is a reasonable number
       (30-600s typical).
 
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
+
 ## Hand-off
 
 The spec is saved as a separate file alongside the Blueprint:
@@ -300,20 +333,24 @@ and executes. Intel's job ends when the spec is written.
 
 - **`iac-config-generator`**: produces files in the user's repo
   (Dockerfile, compose, GH Actions).
-- **`deployment-executor`**: produces a spec the **Deploy Agent**
-  reads at runtime.
+- **`deployment-executor`** (this skill): produces a **generic**
+  executable spec (REST/CLI/SDK) — useful for any consumer.
+- **`deployer-blueprint-shaper`** (sibling): produces the **specific**
+  Deployer HTTP-API payload for the Go service in `deployer/`.
 
 Splitting them:
 
 - Keeps `iac-config-generator` purely about file generation (no
   provider API knowledge).
-- Keeps `deployment-executor` purely about runtime spec (no file
-  generation).
-- Makes the contract between Intel and Deploy Agent **explicit and
-  testable**: the spec is a JSON file both sides agree on.
+- Keeps `deployment-executor` purely about generic runtime spec (no
+  specific Go-Deployer schema).
+- Keeps `deployer-blueprint-shaper` focused on one consumer (the Go
+  Deployer), with `references/deployer-contract.md` as the
+  authoritative source for the Go-derived schema.
 
 This matches `agents.md` §3 + PRD P5 Flow B's split: Intel
-decides + generates; Deploy Agent executes.
+decides + generates; Deploy Agent executes. The shaper is the
+typed adapter between the two.
 
 ## Future extensions
 

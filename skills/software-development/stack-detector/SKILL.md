@@ -296,6 +296,38 @@ Fields explained:
    the validator's long-running check picks it up. Don't make the
    validator guess by enumerating every framework name.
 
+9. **Missing manifest parsers for JVM and Rust.** When this skill
+    was first written, it only parsed Node (`package.json`) and Go
+    (`go.mod`). Two real stack classes were silently dropped:
+
+    - **JVM** (`pom.xml` / `build.gradle` / `build.gradle.kts`): parse
+      `<artifactId>...</artifactId>` entries (regex-based) and match
+      against `JVM_FRAMEWORKS` dict containing
+      `spring-boot-starter*`, `org.springframework.boot`, `micronaut`,
+      `quarkus`, `io.quarkus`. Always populate `runtimes: ["jvm"]`
+      when any of these are found.
+    - **Rust** (`Cargo.toml`): search for crate names (`axum`,
+      `actix-web`, `rocket`, `warp`, `tokio`, `sqlx`) and emit
+      `runtimes: ["rust"]` with `package_manager: "cargo"`. The TOML
+      doesn't have a structured deps field like `package.json`, so
+      the regex is `re.search(rf'\b{crate}\b', text)`.
+
+    **Verification:** A test in the audit's P1 tier that creates a
+    `pom.xml` containing `spring-boot-starter-web` and asserts
+    `detected_stack == ["spring-boot", "postgresql"]` (assuming
+    `org.postgresql:postgresql` is also in the deps) is the
+    fastest way to catch this gap. Same for `Cargo.toml` with
+    `axum = "0.7"`.
+
+10. **Scanning only root + 1 level of children.** For a monorepo
+    like `apps/web/package.json` + `apps/api/go.mod` (2 levels
+    deep), the current code misses both. Either:
+    - Walk recursively (`for f in repo_root.rglob('package.json')`),
+    - Use heuristics like "if no manifest at root, descend into
+      subdirs and look for the most popular manifest".
+    For the MVP, point the user at the leaf dir (e.g. `--local
+    apps/web`). Document this as an acknowledged gap, not a bug.
+
 ## Verification Checklist
 
 - [ ] At least one manifest file read and listed in `manifest_files_found`.
@@ -310,6 +342,10 @@ Fields explained:
       present.
 - [ ] If `incomplete: true`, the JSON is STILL emitted — never refuse to
       return shape, just flag what's missing.
+
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
 
 ## Hand-off
 

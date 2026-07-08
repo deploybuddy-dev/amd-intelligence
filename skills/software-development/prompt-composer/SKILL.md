@@ -356,6 +356,10 @@ to the user.
 - [ ] `visualization_data` is explicitly required (not optional).
 - [ ] System prompt says Bahasa Indonesia for chat_response.
 
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
+
 ## Hand-off
 
 The composed prompt goes to the **LLM Core** (Hermes model). The

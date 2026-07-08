@@ -251,6 +251,10 @@ Do NOT log Blueprint contents to `deploybuddy.log` — log only metadata
 - [ ] `logs/deploybuddy.log` contains only metadata, never blueprint
       contents.
 
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
+
 ## Hand-off
 
 - **Save** returns the `blueprint_id` to the LLM Core, which surfaces
