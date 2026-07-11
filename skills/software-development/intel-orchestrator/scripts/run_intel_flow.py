@@ -1102,6 +1102,7 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
         "The user is chatting, not requesting an actual deployment. Answer in English, max 2-3 paragraphs, "
         "with a friendly and practical tone. Always consider [User Configuration Context] if the user asks about cost, specs, or recommendations. "
         "Return only the final user-facing answer. Never reveal analysis, chain-of-thought, hidden reasoning, drafting notes, self-checks, or instruction checklists. "
+        "Start the user-facing answer with the exact marker FINAL_RESPONSE:. Do not write anything before that marker. "
         "Never expose or recommend internal Python scripts, CLI flags, terminal commands, or local runner paths to the end user. "
         "If the user asks something you can help with "
         "(for example, 'what is Vercel?'), answer it. If the user actually wants to deploy, remind them "
@@ -1205,16 +1206,27 @@ def _sanitize_chat_response(response: str) -> str:
         flags=re.IGNORECASE | re.DOTALL,
     ).strip()
 
-    for marker in ("Final Answer:", "Final Response:"):
+    for marker in ("FINAL_RESPONSE:", "Final Answer:", "Final Response:"):
         marker_index = cleaned.lower().rfind(marker.lower())
         if marker_index >= 0:
             cleaned = cleaned[marker_index + len(marker):].strip()
             break
 
-    if cleaned.lower().startswith("here's a thinking process"):
+    reasoning_headers = (
+        "here's a thinking process",
+        "here is a thinking process",
+        "thinking process:",
+        "analysis:",
+    )
+    if any(cleaned.lower().startswith(header) for header in reasoning_headers):
+        # Some reasoning models ignore reasoning_effort=none and put their
+        # private scratchpad in message.content. Their final answer normally
+        # follows the last completed checklist marker. Only use the suffix
+        # when it contains actual text so a malformed response is not erased.
         completion_marker = cleaned.rfind("✅")
-        if completion_marker >= 0:
-            cleaned = cleaned[completion_marker + 1:].strip()
+        suffix = cleaned[completion_marker + 1:].strip()
+        if completion_marker >= 0 and suffix:
+            cleaned = suffix
 
     return cleaned.lstrip("✅ ").strip()
 

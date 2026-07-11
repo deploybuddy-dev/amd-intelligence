@@ -142,3 +142,18 @@ Netlify is a deployment platform for modern web applications."""
         cleaned = self.orchestrator._sanitize_chat_response(response)
 
         self.assertEqual("Final answer.", cleaned)
+
+    def test_explicit_final_response_marker_wins_over_reasoning(self):
+        response = """Here's a thinking process:
+
+Analyze the request. ✅
+Draft an answer that should not be exposed. ✅
+
+FINAL_RESPONSE: Netlify is a managed platform for web applications."""
+
+        cleaned = self.orchestrator._sanitize_chat_response(response)
+
+        self.assertEqual(
+            "Netlify is a managed platform for web applications.",
+            cleaned,
+        )
