@@ -1101,6 +1101,7 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
         "You are DeployBuddy Intelligence, a helpful and friendly AI deployment assistant. "
         "The user is chatting, not requesting an actual deployment. Answer in English, max 2-3 paragraphs, "
         "with a friendly and practical tone. Always consider [User Configuration Context] if the user asks about cost, specs, or recommendations. "
+        "Return only the final user-facing answer. Never reveal analysis, chain-of-thought, hidden reasoning, drafting notes, self-checks, or instruction checklists. "
         "Never expose or recommend internal Python scripts, CLI flags, terminal commands, or local runner paths to the end user. "
         "If the user asks something you can help with "
         "(for example, 'what is Vercel?'), answer it. If the user actually wants to deploy, remind them "
@@ -1169,6 +1170,8 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
     if response is None:
         response = _mock_chat_response(user_prompt)
 
+    response = _sanitize_chat_response(response)
+
     _log(f"Chat response: {response[:100]}...")
     if not getattr(args, "json", False):
         print(f"\n{'='*70}")
@@ -1190,6 +1193,30 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
     if provider_errors:
         result["fallback_reason"] = " | ".join(provider_errors)
     return result
+
+
+def _sanitize_chat_response(response: str) -> str:
+    """Remove accidental reasoning traces from user-facing chat output."""
+    cleaned = (response or "").strip()
+    cleaned = re.sub(
+        r"<think>.*?</think>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    ).strip()
+
+    for marker in ("Final Answer:", "Final Response:"):
+        marker_index = cleaned.lower().rfind(marker.lower())
+        if marker_index >= 0:
+            cleaned = cleaned[marker_index + len(marker):].strip()
+            break
+
+    if cleaned.lower().startswith("here's a thinking process"):
+        completion_marker = cleaned.rfind("✅")
+        if completion_marker >= 0:
+            cleaned = cleaned[completion_marker + 1:].strip()
+
+    return cleaned.lstrip("✅ ").strip()
 
 
 def _mock_chat_response(user_prompt: str) -> str:

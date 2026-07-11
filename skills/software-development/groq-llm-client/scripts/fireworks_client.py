@@ -12,6 +12,7 @@ from typing import Optional
 DEFAULT_MODEL = "accounts/fireworks/models/deepseek-v3p1"
 DEFAULT_BASE_URL = "https://api.fireworks.ai/inference/v1"
 DEFAULT_TIMEOUT = 60
+DEFAULT_REASONING_EFFORT = "none"
 
 
 class FireworksNotConfiguredError(Exception):
@@ -44,6 +45,10 @@ def get_config() -> dict:
         "timeout": int(
             os.environ.get("FIREWORKS_TIMEOUT", str(DEFAULT_TIMEOUT))
         ),
+        "reasoning_effort": os.environ.get(
+            "FIREWORKS_REASONING_EFFORT", DEFAULT_REASONING_EFFORT
+        ).strip()
+        or DEFAULT_REASONING_EFFORT,
     }
 
 
@@ -84,6 +89,9 @@ def fireworks_chat_completion(
             ],
             temperature=temperature,
             max_tokens=max_tokens,
+            extra_body={
+                "reasoning_effort": config["reasoning_effort"],
+            },
         )
     except Exception as error:
         raise FireworksAPIError(str(error)[:500]) from error

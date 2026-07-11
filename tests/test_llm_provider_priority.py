@@ -118,3 +118,27 @@ class LLMProviderPriorityTests(TestCase):
         self.assertEqual("groq", result["provider"])
         self.assertEqual("Groq fallback response", result["response"])
         self.assertIn("Fireworks", result["fallback_reason"])
+
+    def test_reasoning_trace_is_removed_from_chat_response(self):
+        response = """Here's a thinking process:
+
+Analyze User Input:
+The user asks about Netlify.
+
+Ready. Output matches response.✅
+
+Netlify is a deployment platform for modern web applications."""
+
+        cleaned = self.orchestrator._sanitize_chat_response(response)
+
+        self.assertEqual(
+            "Netlify is a deployment platform for modern web applications.",
+            cleaned,
+        )
+
+    def test_think_tags_are_removed_from_chat_response(self):
+        response = "<think>Private reasoning must not be shown.</think>Final answer."
+
+        cleaned = self.orchestrator._sanitize_chat_response(response)
+
+        self.assertEqual("Final answer.", cleaned)
