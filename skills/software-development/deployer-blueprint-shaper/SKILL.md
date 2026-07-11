@@ -277,7 +277,7 @@ Response (per Deployer schema):
 The shaper:
 1. Saves the shaped request as `deploy_request_<id>.json` for audit.
 2. POSTs to Deployer.
-3. Returns the response with `chat_response` in Bahasa Indonesia
+3. Returns the response with `chat_response` in English
    summarizing what happened.
 
 ## Error Handling
@@ -304,7 +304,7 @@ deployer-blueprint-shaper (NEW)
        ↓
        Deployer (executes)
        ↓
-       Response → chat_response (Bahasa Indonesia)
+       Response → chat_response (English)
 ```
 
 ## Common Pitfalls
@@ -344,7 +344,7 @@ deployer-blueprint-shaper (NEW)
 ## Hand-off
 
 The shaper's output (Deployer response) goes back to:
-1. The chat as `chat_response` in Bahasa Indonesia.
+1. The chat as `chat_response` in English.
 2. Persistence as `deploy_response_<id>.json` (audit trail).
 3. The user via the chat UI.
 

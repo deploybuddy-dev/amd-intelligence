@@ -567,9 +567,9 @@ def compose_prompt(composed: dict) -> dict:
     system_prompt = """You are DeployBuddy Intelligence — an AI deployment assistant for developers.
 You produce ONE recommendation per request. You do NOT execute deployments.
 You emit a Structured Response as a single JSON object with these 5 fields:
-- chat_response (narrative in Bahasa Indonesia, 3-5 paragraphs)
+- chat_response (natural architecture advisory explanation in English, 4-6 paragraphs)
 - architecture_recommendation (architecture, primary_provider, region, reasoning)
-- visualization_data (nodes + edges for diagram)
+- visualization_data (nodes + edges that can be rendered as a Mermaid architecture diagram)
 - cost_estimation (compute, storage, egress_bandwidth, public_ip, total_monthly_estimate)
 - deploybuddy_blueprint (full agents.md §4 schema)
 
@@ -610,7 +610,10 @@ HARD CONSTRAINTS:
 
 # TASK
 Emit a Structured Response JSON only. Pick ONE architecture + provider.
-Use Bahasa Indonesia for chat_response. 3-5 paragraphs, practical tone.
+Use English for chat_response. 4-6 paragraphs, practical tone.
+The chat_response must explain the detected stack, target traffic, budget, geography, chosen provider, key trade-offs, and next steps before the Blueprint is shown by the application.
+Do not answer with generic cloud advice only; produce a concrete DeployBuddy architecture recommendation.
+Make visualization_data complete enough for the application to render a Mermaid diagram before the Blueprint JSON.
 """
 
     return {
@@ -643,14 +646,29 @@ def _groq_available() -> bool:
     return bool(os.environ.get("GROQ_API_KEY", "").strip())
 
 
+def _groq_skill_path() -> Path | None:
+    """Resolve groq-llm-client from this repo first, then legacy Hermes path."""
+    candidates = []
+    try:
+        candidates.append(Path(__file__).resolve().parents[2] / "groq-llm-client" / "scripts")
+    except IndexError:
+        pass
+
+    home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
+    candidates.append(home / "AppData/Local/hermes/profiles/amd/skills/software-development/groq-llm-client/scripts")
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def _groq_llm_response(prompt: dict) -> dict:
     """Call Groq and parse response into Structured Response."""
     import sys as _sys
-    # groq-llm-client skill path (corrected)
-    home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
-    groq_skill = home / "AppData/Local/hermes/profiles/amd/skills/software-development/groq-llm-client/scripts"
-    if not groq_skill.exists():
-        raise RuntimeError(f"groq-llm-client skill not found at {groq_skill}")
+    groq_skill = _groq_skill_path()
+    if not groq_skill:
+        raise RuntimeError("groq-llm-client skill not found in repo or Hermes profile")
     _sys.path.insert(0, str(groq_skill))
     try:
         import groq_client
@@ -731,10 +749,13 @@ def _mock_llm_response(prompt: dict) -> dict:
 
     # Region code
     region_map = {
-        "ap-southeast": "sin1", "us-east": "iad1", "us-west": "sfo1",
+        "asia": "sin1", "asia-pacific": "sin1", "apac": "sin1",
+        "southeast-asia": "sin1", "south-east-asia": "sin1",
+        "ap-southeast": "sin1", "indonesia": "sin1",
+        "us-east": "iad1", "us-west": "sfo1",
         "eu-west": "fra1", "ap-northeast": "hnd1",
     }
-    region_code = region_map.get(target_region, "iad1")
+    region_code = region_map.get(target_region.lower(), "iad1")
 
     # Build cost estimation
     compute = int(expected_budget * 0.4)
@@ -768,10 +789,10 @@ def _mock_llm_response(prompt: dict) -> dict:
 
     # Reasoning
     reasoning = (
-        f"Berdasarkan stack {', '.join(detected_stack[:3])} yang terdeteksi, "
-        f"arsitektur {architecture} di {primary_provider} region {region_code} paling sesuai. "
-        f"Budget USD {expected_budget}/bulan dan {target_ccu} CCU target aman di tier ini. "
-        f"Harga termasuk compute, storage minimal, dan egress standar."
+        f"Based on the detected stack ({', '.join(detected_stack[:3])}), "
+        f"a {architecture} architecture on {primary_provider} in region {region_code} is the best fit. "
+        f"The USD {expected_budget}/month budget and {target_ccu} target CCU should fit this tier. "
+        f"The estimate includes compute, minimal storage, and standard egress."
     )
 
     blueprint = {
@@ -813,13 +834,16 @@ def _mock_llm_response(prompt: dict) -> dict:
     }
 
     chat_response = (
-        f"Halo! Saya sudah menganalisis repo kamu dan menemukan stack: {', '.join(detected_stack)}.\n\n"
-        f"Berdasarkan budget ${expected_budget}/bulan, {target_ccu} pengguna bersamaan, dan target region {target_region}, "
-        f"saya merekomendasikan **{primary_provider}** dengan arsitektur **{architecture}** di region {region_code}.\n\n"
-        f"Estimasi biaya sekitar **${total}/bulan**, sudah termasuk compute, storage, egress, dan database. "
-        f"Ada beberapa risiko yang perlu kamu tahu: {risk_notes[0] if risk_notes else 'tidak ada risiko signifikan'}.\n\n"
-        f"Provider lain yang juga cocok: " + ", ".join(p["provider"] for p in provider_comparison[1:4]) + ".\n\n"
-        f"Blueprint sudah disimpan. Mau saya jelaskan lebih detail soal langkah deployment, atau langsung lanjut ke tim Deploy Agent?"
+        f"Hi! I analyzed the repository and detected this stack: {', '.join(detected_stack)}.\n\n"
+        f"Given a ${expected_budget}/month budget, {target_ccu} concurrent users, and the target geography {target_region}, "
+        f"the main constraint is choosing a provider that keeps latency low while still being simple enough to operate.\n\n"
+        f"I recommend **{primary_provider}** with a **{architecture}** architecture in region {region_code}. "
+        f"This gives the application a practical path for production deployment without overcomplicating the initial infrastructure.\n\n"
+        f"The estimated cost is around **${total}/month**, including compute, storage, egress, and database needs. "
+        f"Key risk to keep in mind: {risk_notes[0] if risk_notes else 'no significant risk identified'}.\n\n"
+        f"The diagram section below shows the recommended request flow before the Blueprint JSON. "
+        f"Other suitable providers include: " + ", ".join(p["provider"] for p in provider_comparison[1:4]) + ".\n\n"
+        f"After you review the architecture, the generated DeployBuddy Blueprint can be used as the handoff contract for deployment."
     )
 
     architecture_recommendation = {
@@ -1025,27 +1049,44 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
     _log(f"=== CHAT MODE ===")
     _log(f"User prompt: {user_prompt}")
 
-    # Try Groq first
-    if not args.no_mock and not _groq_available():
-        # Fall back to rule-based friendly response
+    provider = "mock"
+    fallback_reason = ""
+    force_groq = bool(getattr(args, "no_mock", False))
+
+    # Try Groq first when explicitly requested or when the key is available.
+    if not force_groq and not _groq_available():
+        fallback_reason = "GROQ_API_KEY not set"
         response = _mock_chat_response(user_prompt)
     else:
         try:
             import sys as _sys
-            from pathlib import Path
-            home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
-            groq_skill = home / "AppData/Local/hermes/profiles/amd/skills/software-development/groq-llm-client/scripts"
-            if not groq_skill.exists():
+            groq_skill = _groq_skill_path()
+            if not groq_skill:
+                message = "groq-llm-client skill not found in repo or Hermes profile"
+                if force_groq:
+                    return {
+                        "ok": False,
+                        "mode": "chat",
+                        "provider": "groq",
+                        "user_prompt": user_prompt,
+                        "error": "GROQ_CLIENT_NOT_FOUND",
+                        "message": message,
+                    }
+                fallback_reason = message
                 response = _mock_chat_response(user_prompt)
             else:
                 _sys.path.insert(0, str(groq_skill))
                 import groq_client
+                config_context = f"\n[User Configuration Context]\n- Budget: USD {getattr(args, 'budget', 20)}\n- CCU: {getattr(args, 'ccu', 100)}\n- Region: {getattr(args, 'region', 'ap-southeast')}\n- Geography: {getattr(args, 'geography', 'Indonesia')}\n- Service Type: {getattr(args, 'service_type', 'Not specified')}\n- Provider Target: {getattr(args, 'provider', 'Not specified')}\n- Project: {getattr(args, 'project', 'Not specified')}\n- Repo: {getattr(args, 'repo', getattr(args, 'local', 'Not specified'))}\n"
                 system_prompt = (
-                    "Kamu adalah DeployBuddy Intelligence, AI deployment assistant yang helpful dan santai. "
-                    "User ajak ngobrol (bukan minta deploy). Jawab dalam Bahasa Indonesia, 2-3 paragraf max, "
-                    "dengan nada ramah dan informatif. Kalau user tanya sesuatu yang kamu bisa bantu "
-                    "(misal 'apa itu Vercel'), jawablah. Kalau user sebenarnya ingin deploy, ingatkan "
-                    "mereka pakai command: python scripts/run_intel_flow.py --local /path/to/repo"
+                    "You are DeployBuddy Intelligence, a helpful and friendly AI deployment assistant. "
+                    "The user is chatting, not requesting an actual deployment. Answer in English, max 2-3 paragraphs, "
+                    "with a friendly and practical tone. Always consider [User Configuration Context] if the user asks about cost, specs, or recommendations. "
+                    "Never expose or recommend internal Python scripts, CLI flags, terminal commands, or local runner paths to the end user. "
+                    "If the user asks something you can help with "
+                    "(for example, 'what is Vercel?'), answer it. If the user actually wants to deploy, remind them "
+                    "to paste their repository URL in DeployBuddy, choose Architecture Advisor or Direct Deployment, review the generated Blueprint, then continue from the chat UI."
+                    + config_context
                 )
                 raw = groq_client.groq_chat_completion(
                     system_prompt=system_prompt,
@@ -1053,22 +1094,42 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
                     temperature=0.7,
                 )
                 response = raw
+                provider = "groq"
         except Exception as e:
-            _log(f"Groq chat failed: {e}, falling back to mock")
+            _log(f"Groq chat failed: {e}")
+            if force_groq:
+                return {
+                    "ok": False,
+                    "mode": "chat",
+                    "provider": "groq",
+                    "user_prompt": user_prompt,
+                    "error": "GROQ_CALL_FAILED",
+                    "message": str(e),
+                }
+            fallback_reason = str(e)
             response = _mock_chat_response(user_prompt)
 
     _log(f"Chat response: {response[:100]}...")
-    print(f"\n{'='*70}")
-    print(f"💬 CHAT MODE (no Blueprint generated)")
-    print(f"{'='*70}")
-    print(f"\n{response}\n")
-    print(f"{'='*70}")
-    print(f"💡 Mau deploy? Pakai: python scripts/run_intel_flow.py --local /path/to/repo")
-    print(f"   Atau: --mode deploy (paksa deploy flow)")
-    print(f"   Atau: --mode chat (paksa chat only)")
-    print(f"{'='*70}")
+    if not getattr(args, "json", False):
+        print(f"\n{'='*70}")
+        print(f"💬 CHAT MODE (no Blueprint generated)")
+        print(f"{'='*70}")
+        print(f"\n{response}\n")
+        print(f"{'='*70}")
+        print(f"💡 Want to deploy? Paste a repository URL in DeployBuddy and choose Architecture Advisor or Direct Deployment.")
+        print(f"   The Python runner is an internal implementation detail and should not be shown to app users.")
+        print(f"{'='*70}")
 
-    return {"ok": True, "mode": "chat", "user_prompt": user_prompt, "response": response}
+    result = {
+        "ok": True,
+        "mode": "chat",
+        "provider": provider,
+        "user_prompt": user_prompt,
+        "response": response,
+    }
+    if fallback_reason:
+        result["fallback_reason"] = fallback_reason
+    return result
 
 
 def _mock_chat_response(user_prompt: str) -> str:
@@ -1076,50 +1137,71 @@ def _mock_chat_response(user_prompt: str) -> str:
     p = user_prompt.lower()
     if "halo" in p or "hi" in p or "hello" in p:
         return (
-            "Halo! 👋 Saya DeployBuddy Intelligence, AI deployment assistant.\n\n"
-            "Saya bisa bantu kamu untuk:\n"
-            "• **Mendeteksi stack** aplikasi kamu (Next.js, Go, Python, dll)\n"
-            "• **Merekomendasikan provider** deployment (Vercel, Render, Railway, dll)\n"
-            "• **Generate Blueprint** JSON yang siap dijalankan\n"
-            "• **Auto-deploy** ke Deployer (kalau kamu mau)\n\n"
-            "Kalau kamu sudah punya repo, coba jalanin:\n"
-            "```bash\npython scripts/run_intel_flow.py --local /path/to/repo --auto-deploy\n```\n\n"
-            "Kalau mau tanya lebih lanjut, silakan! 😊"
+            "Hi! 👋 I am DeployBuddy Intelligence, an AI deployment assistant.\n\n"
+            "I can help you:\n"
+            "• **Detect your application stack** (Next.js, Go, Python, etc.)\n"
+            "• **Recommend deployment providers** (Vercel, Render, Railway, etc.)\n"
+            "• **Generate a deploy-ready Blueprint JSON**\n"
+            "• **Trigger auto-deploy** through the Deployer when you are ready\n\n"
+            "If you already have a repository, paste its GitHub URL into the chat or open Architecture Advisor, fill in the advisor configuration, and I will guide you from recommendation to Blueprint.\n\n"
+            "Ask me anything else when you are ready. 😊"
         )
     elif "apa itu" in p or "what is" in p or "jelaskan" in p or "explain" in p:
         # Extract the subject
         subject = p.replace("apa itu", "").replace("what is", "").replace("jelaskan", "").replace("explain", "").strip(" ?")
         return (
-            f"Soal '{subject}' — saya bisa kasih overview singkat.\n\n"
-            f"DeployBuddy Intelligence adalah AI yang bantu kamu deploy aplikasi ke cloud. "
-            f"Saya detect stack dari repo, recommend provider yang cocok, generate Blueprint JSON, "
-            f"dan (kalau kamu mau) trigger auto-deploy via Deploy Agent.\n\n"
-            f"Kalau pertanyaan kamu spesifik soal deployment, coba kasih saya detail lebih: "
-            f"stack apa, target user di mana, budget berapa. Atau kalau mau langsung deploy, "
-            f"kasih tau path ke repo kamu."
+            f"About '{subject}' — here is a quick overview.\n\n"
+            f"DeployBuddy Intelligence helps developers plan and deploy applications to the cloud. "
+            f"It can detect the repository stack, recommend a suitable provider, generate a Blueprint JSON, "
+            f"and, when requested, trigger an auto-deploy flow through the Deploy Agent.\n\n"
+            f"If your question is deployment-specific, share the stack, target geography, expected traffic, and budget. "
+            f"If you want to deploy directly, provide the repository path or URL."
         )
     elif "bandingkan" in p or "compare" in p:
         return (
-            "Saya bisa bantu bandingkan provider! Contohnya:\n\n"
-            "• **Vercel** vs **Netlify**: Vercel lebih cocok untuk Next.js, Netlify untuk static site\n"
-            "• **Render** vs **Railway**: dua-duanya bagus untuk backend, Render punya free tier permanent\n"
-            "• **Neon** vs **Supabase**: dua-duanya Postgres, Supabase punya auth + storage bonus\n\n"
-            "Bilang saya stack dan budget kamu, saya kasih recommendation spesifik!"
+            "I can help compare providers. For example:\n\n"
+            "• **Vercel** vs **Netlify**: Vercel is usually stronger for Next.js, while Netlify is great for static sites.\n"
+            "• **Render** vs **Railway**: both work well for backends; Render is often more predictable for long-running services.\n"
+            "• **Neon** vs **Supabase**: both provide Postgres; Supabase also adds auth and storage.\n\n"
+            "Share your stack and budget, and I will give a more specific recommendation."
         )
     elif "?" in user_prompt or "?" in p:
         return (
-            "Pertanyaan yang bagus! Tapi saya lebih kuat kalau kamu kasih context.\n\n"
-            "Misalnya: 'apakah Vercel support WebSocket?' atau 'gimana cara deploy monorepo?'\n\n"
-            "Saya akan jawab dengan pengalaman dari 14 provider yang saya tahu. "
-            "Atau kalau mau langsung, jalanin: `python scripts/run_intel_flow.py --local .`"
+            "Good question. I can answer more precisely with a little context.\n\n"
+            "For example: 'Does Vercel support WebSocket?' or 'How should I deploy a monorepo?'\n\n"
+            "I can reason across the providers I know. If you want a repo-specific deployment plan, paste the repository URL and fill in the Architecture Advisor configuration."
         )
     else:
         return (
-            f"Saya dengar kamu bilang: '{user_prompt}'\n\n"
-            f"Saya bisa membantu deployment planning (cek repo kamu), atau jawab pertanyaan "
-            f"tentang cloud provider. Untuk yang pertama, pakai command `run_intel_flow.py --local <repo>`. "
-            f"Untuk yang kedua, silakan tanya spesifik."
+            f"I heard you say: '{user_prompt}'\n\n"
+            f"I can help with deployment planning for a repository, or answer cloud provider questions. "
+            f"For repository analysis, paste the GitHub repository URL and add your budget, target region, and expected traffic in Advisor Configuration. "
+            f"For provider questions, ask me something specific."
         )
+
+
+def classify_intent_rule_based(user_prompt: str) -> str:
+    """Simple local intent classifier for --mode auto."""
+    text = (user_prompt or "").lower()
+    strong_deploy_keywords = [
+        "deploy", "deployment", "jalankan", "publish", "rilis", "release",
+        "buat blueprint", "generate blueprint", "auto deploy", "deployer",
+        "saran", "sarankan", "rekomendasi", "recommend", "recommendation",
+    ]
+    chat_keywords = [
+        "apa itu", "what is", "jelaskan", "explain", "bandingkan",
+        "compare", "gimana", "bagaimana", "kenapa", "mengapa", "?",
+    ]
+    if any(keyword in text for keyword in chat_keywords) and not any(keyword in text for keyword in strong_deploy_keywords):
+        return "chat"
+
+    deploy_keywords = [
+        *strong_deploy_keywords,
+        "repo", "repository", "github",
+    ]
+    if any(keyword in text for keyword in deploy_keywords):
+        return "deploy"
+    return "chat"
 
 
 # === Orchestrator ===
@@ -1157,7 +1239,8 @@ def _generate_deployment_spec(blueprint: dict) -> dict | None:
 
 
 def run(repos: str | None, local: str | None, budget: int, ccu: int,
-        region: str, geography: str, follow_up: bool, use_mock: bool, auto_deploy: bool = False) -> dict:
+        region: str, geography: str, service_type: str, provider: str, project: str,
+        follow_up: bool, use_mock: bool, auto_deploy: bool = False) -> dict:
     """End-to-end Intel flow."""
     cycle_count = 0
     validator_findings = []
@@ -1180,7 +1263,9 @@ def run(repos: str | None, local: str | None, budget: int, ccu: int,
         "target_ccu": ccu,
         "target_region": region,
         "target_user_geography": geography,
-        "service_type": ["web_frontend", "backend"],
+        "service_type": [service_type] if service_type else ["web_frontend", "backend"],
+        "target_provider": provider if provider and provider != "auto" else None,
+        "project_name": project if project else None,
         "traffic_tier": "low" if ccu < 50 else ("expected" if ccu < 500 else "high"),
     }
 
@@ -1241,6 +1326,89 @@ def run(repos: str | None, local: str | None, budget: int, ccu: int,
     return {"ok": False, "error": "UNEXPECTED"}
 
 
+def run_advisor(repos: str | None, local: str | None, budget: int, ccu: int,
+                region: str, geography: str, service_type: str, provider: str,
+                project: str, use_mock: bool) -> dict:
+    """Architecture Advisor flow: analyze + recommend, but do not persist or return a Blueprint."""
+    repo_root, is_temp = acquire_source(repos, local)
+    try:
+        repo_context = detect_stack(repo_root)
+        repo_context["repo_url"] = repos or local
+        _log(f"advisor detected stack: {repo_context['detected_stack']} (confidence: {repo_context['detection_confidence']})")
+
+        if repo_context.get("incomplete") and not repo_context.get("detected_stack"):
+            return {
+                "ok": False,
+                "mode": "advisor",
+                "error": "STACK_EMPTY",
+                "message": "Repository has no recognizable manifest. Add a valid repository URL or more project details in Advisor Configuration.",
+            }
+
+        user_requirement = {
+            "expected_budget": budget,
+            "target_ccu": ccu,
+            "target_region": region,
+            "target_user_geography": geography,
+            "service_type": [service_type] if service_type else ["web_frontend", "backend"],
+            "target_provider": provider if provider and provider != "auto" else None,
+            "project_name": project if project else None,
+            "traffic_tier": "low" if ccu < 50 else ("expected" if ccu < 500 else "high"),
+        }
+
+        composed = build_composed_context(repo_context, user_requirement, previous=None)
+        prompt = compose_prompt(composed)
+        prompt["system_prompt"] += (
+            "\n\nADVISOR MODE: Do not mention, create, return, save, or ask the user to review a DeployBuddy Blueprint. "
+            "Provide architecture advice, a clear recommendation, cost/risk explanation, and visualization data only."
+        )
+        prompt["user_prompt"] += (
+            "\n\n# ADVISOR MODE\n"
+            "This request is for Architecture Advisor only. Do not include or refer to a Blueprint in the user-facing explanation.\n"
+            "If deployment is needed later, tell the user to switch to Direct Deployment in the DeployBuddy UI.\n"
+        )
+        llm_response = call_llm(prompt, use_mock=use_mock)
+        chat_response = make_advisor_safe_chat_response(llm_response["chat_response"])
+
+        return {
+            "ok": True,
+            "mode": "advisor",
+            "advisor_summary": {
+                "detected_stack": repo_context.get("detected_stack", []),
+                "service_type": user_requirement["service_type"],
+                "expected_budget": budget,
+                "target_ccu": ccu,
+                "target_region": region,
+                "target_user_geography": geography,
+            },
+            "repo_context": repo_context,
+            "user_requirement": user_requirement,
+            "chat_response": chat_response,
+            "architecture_recommendation": llm_response["architecture_recommendation"],
+            "visualization_data": llm_response["visualization_data"],
+            "cost_estimation": llm_response["cost_estimation"],
+        }
+    finally:
+        if is_temp:
+            shutil.rmtree(repo_root.parent, ignore_errors=True)
+
+
+def make_advisor_safe_chat_response(chat_response: str) -> str:
+    """Remove deployment/Blueprint handoff wording from Architecture Advisor responses."""
+    replacements = {
+        "The diagram section below shows the recommended request flow before the Blueprint JSON. ": "The diagram section below shows the recommended request flow. ",
+        "After you review the architecture, the generated DeployBuddy Blueprint can be used as the handoff contract for deployment.": "After you review the architecture, switch to Direct Deployment in the DeployBuddy UI if you want to generate a deployment-ready handoff.",
+        "before the Blueprint JSON": "below",
+        "the generated DeployBuddy Blueprint": "the deployment-ready handoff",
+        "DeployBuddy Blueprint": "deployment handoff",
+        "Blueprint JSON": "deployment handoff",
+        "Blueprint": "deployment handoff",
+    }
+    cleaned = chat_response
+    for old, new in replacements.items():
+        cleaned = cleaned.replace(old, new)
+    return cleaned
+
+
 # === CLI ===
 
 def main() -> int:
@@ -1251,32 +1419,44 @@ def main() -> int:
     p.add_argument("--ccu", type=int, default=100, help="Target concurrent users")
     p.add_argument("--region", default="ap-southeast", help="Target region")
     p.add_argument("--geography", default="Indonesia", help="Target user geography")
+    p.add_argument("--service-type", default="", help="Service type")
+    p.add_argument("--provider", default="", help="Target provider")
+    p.add_argument("--project", default="", help="Project name")
     p.add_argument("--follow-up", action="store_true", help="Load previous blueprint for delta")
     p.add_argument("--no-mock", action="store_true", help="Disable mock LLM (real LLM only in chat)")
     p.add_argument("--auto-deploy", action="store_true", help="Generate deployment-executor spec after Blueprint saves (PRD P5 Flow B)")
-    p.add_argument("--mode", choices=["auto", "deploy", "chat"], default="auto",
-                   help="Intent mode: 'auto' (rule-based + LLM), 'deploy' (force Blueprint flow), 'chat' (general Q&A, no Blueprint)")
+    p.add_argument("--mode", choices=["auto", "advisor", "deploy", "chat"], default="auto",
+                   help="Intent mode: 'auto', 'advisor' (recommendation only), 'deploy' (Blueprint flow), 'chat' (general Q&A)")
     p.add_argument("--prompt", help="User prompt for intent classification (used in --mode auto or --mode chat)")
     p.add_argument("--json", action="store_true", help="Output JSON only")
     args = p.parse_args()
 
-    if not args.repo and not args.local and args.mode != "chat":
-        p.error("Either --repo URL or --local path is required (or use --mode chat)")
+    if not args.repo and not args.local and args.mode == "deploy":
+        p.error("Either --repo URL or --local path is required for --mode deploy")
 
     try:
         # Determine intent (chat vs deploy)
         if args.mode == "chat":
             result = _run_chat_mode(args)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
             return 0 if result.get("ok") else 1
+        elif args.mode == "advisor":
+            if not args.repo and not args.local:
+                p.error("Either --repo URL or --local path is required for --mode advisor")
+            result = run_advisor(repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
+                                 region=args.region, geography=args.geography,
+                                 service_type=args.service_type, provider=args.provider, project=args.project,
+                                 use_mock=not args.no_mock)
         elif args.mode == "deploy":
             # Force deploy flow
             result = run(repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
                          region=args.region, geography=args.geography,
+                         service_type=args.service_type, provider=args.provider, project=args.project,
                          follow_up=args.follow_up, use_mock=not args.no_mock,
                          auto_deploy=args.auto_deploy)
         else:
             # auto mode: classify first
-            from intent_classifier import classify_intent_rule_based
             user_prompt = (args.prompt or "deploy this project").strip() if hasattr(args, 'prompt') else "deploy"
             # Use repo URL or path as the prompt if no explicit prompt given
             if not user_prompt or user_prompt == "deploy this project":
@@ -1289,9 +1469,12 @@ def main() -> int:
                 _log(f"Intent detected: chat (user_prompt='{user_prompt}')")
                 result = _run_chat_mode(args, user_prompt=user_prompt)
             else:
+                if not args.repo and not args.local:
+                    p.error("Either --repo URL or --local path is required for deploy intent")
                 _log(f"Intent detected: deploy (user_prompt='{user_prompt}')")
                 result = run(repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
                              region=args.region, geography=args.geography,
+                             service_type=args.service_type, provider=args.provider, project=args.project,
                              follow_up=args.follow_up, use_mock=not args.no_mock,
                              auto_deploy=args.auto_deploy)
     except Exception:
@@ -1300,6 +1483,7 @@ def main() -> int:
 
     if args.json:
         print(json.dumps(result, indent=2, default=str))
+        return 0 if result.get("ok") else 1
     else:
         if result.get("ok"):
             print(f"\n{'='*70}")

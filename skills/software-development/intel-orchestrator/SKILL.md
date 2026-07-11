@@ -167,7 +167,7 @@ indexed in `index.json`.
 
 ```
 Return to user:
-  - chat_response (narrative in Bahasa Indonesia)
+  - chat_response (narrative in English)
   - architecture_recommendation summary
   - cost_estimation (itemized)
   - blueprint_id (so user can re-load in follow-up)
@@ -233,8 +233,7 @@ Orchestrator:
 ```
 
 The user gets a complete deployment plan in **one turn**, in
-**Bahasa Indonesia**, with itemized cost and a Blueprint saved for
-follow-up.
+**English**, with itemized cost and a Blueprint saved for follow-up.
 
 ## Source-doc discovery protocol (read before declaring scope done)
 
@@ -263,7 +262,7 @@ Step 8: deployment-executor  → spec_*.json saved (executable spec)
          - health_check, rollback, env_vars
 Step 9: deployer-blueprint-shaper → deploy_request_*.json saved
                                   → POST DEPLOYER_URL/api/deployments
-Step 10: return Deployer response to user as chat_response (Bahasa Indonesia)
+Step 10: return Deployer response to user as chat_response (English)
 ```
 
 `executable_now: false` is a hard gate. The orchestrator sets it
@@ -396,7 +395,7 @@ runs the call.
 - [ ] FAILED Blueprints saved as `draft`, PASS as `final`.
 - [ ] visualization_data is in the LLM response (even if not
       validated).
-- [ ] chat_response is in Bahasa Indonesia.
+- [ ] chat_response is in English.
 - [ ] `requires_user_confirmation_for_auto_deploy` is `true` unless
       user explicitly typed deploy-now.
 - [ ] The orchestrator does NOT call Deploy Agent — that is a
@@ -460,7 +459,7 @@ The `intent_classifier.py` script (in `scripts/`) implements:
    `"unknown"`.
 
 The chat-mode handler:
-- Uses a friendly mock response in Bahasa Indonesia (no Blueprint).
+- Uses a friendly mock response in English (no Blueprint).
 - If Groq is available, calls LLM with a chat-tuned system prompt
   (different from the deploy-mode one — chat is conversational,
   deploy is JSON-strict).

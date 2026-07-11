@@ -567,9 +567,9 @@ def compose_prompt(composed: dict) -> dict:
     system_prompt = """You are DeployBuddy Intelligence — an AI deployment assistant for developers.
 You produce ONE recommendation per request. You do NOT execute deployments.
 You emit a Structured Response as a single JSON object with these 5 fields:
-- chat_response (narrative in Bahasa Indonesia, 3-5 paragraphs)
+- chat_response (natural architecture advisory explanation in English, 4-6 paragraphs)
 - architecture_recommendation (architecture, primary_provider, region, reasoning)
-- visualization_data (nodes + edges for diagram)
+- visualization_data (nodes + edges that can be rendered as a Mermaid architecture diagram)
 - cost_estimation (compute, storage, egress_bandwidth, public_ip, total_monthly_estimate)
 - deploybuddy_blueprint (full agents.md §4 schema)
 
@@ -610,7 +610,10 @@ HARD CONSTRAINTS:
 
 # TASK
 Emit a Structured Response JSON only. Pick ONE architecture + provider.
-Use Bahasa Indonesia for chat_response. 3-5 paragraphs, practical tone.
+Use English for chat_response. 4-6 paragraphs, practical tone.
+The chat_response must explain the detected stack, target traffic, budget, geography, chosen provider, key trade-offs, and next steps before the Blueprint is shown by the application.
+Do not answer with generic cloud advice only; produce a concrete DeployBuddy architecture recommendation.
+Make visualization_data complete enough for the application to render a Mermaid diagram before the Blueprint JSON.
 """
 
     return {
@@ -697,10 +700,13 @@ def _mock_llm_response(prompt: dict) -> dict:
 
     # Region code
     region_map = {
-        "ap-southeast": "sin1", "us-east": "iad1", "us-west": "sfo1",
+        "asia": "sin1", "asia-pacific": "sin1", "apac": "sin1",
+        "southeast-asia": "sin1", "south-east-asia": "sin1",
+        "ap-southeast": "sin1", "indonesia": "sin1",
+        "us-east": "iad1", "us-west": "sfo1",
         "eu-west": "fra1", "ap-northeast": "hnd1",
     }
-    region_code = region_map.get(target_region, "iad1")
+    region_code = region_map.get(target_region.lower(), "iad1")
 
     # Build cost estimation
     compute = int(expected_budget * 0.4)
@@ -734,10 +740,10 @@ def _mock_llm_response(prompt: dict) -> dict:
 
     # Reasoning
     reasoning = (
-        f"Berdasarkan stack {', '.join(detected_stack[:3])} yang terdeteksi, "
-        f"arsitektur {architecture} di {primary_provider} region {region_code} paling sesuai. "
-        f"Budget USD {expected_budget}/bulan dan {target_ccu} CCU target aman di tier ini. "
-        f"Harga termasuk compute, storage minimal, dan egress standar."
+        f"Based on the detected stack ({', '.join(detected_stack[:3])}), "
+        f"a {architecture} architecture on {primary_provider} in region {region_code} is the best fit. "
+        f"The USD {expected_budget}/month budget and {target_ccu} target CCU should fit this tier. "
+        f"The estimate includes compute, minimal storage, and standard egress."
     )
 
     blueprint = {
@@ -779,13 +785,16 @@ def _mock_llm_response(prompt: dict) -> dict:
     }
 
     chat_response = (
-        f"Halo! Saya sudah menganalisis repo kamu dan menemukan stack: {', '.join(detected_stack)}.\n\n"
-        f"Berdasarkan budget ${expected_budget}/bulan, {target_ccu} pengguna bersamaan, dan target region {target_region}, "
-        f"saya merekomendasikan **{primary_provider}** dengan arsitektur **{architecture}** di region {region_code}.\n\n"
-        f"Estimasi biaya sekitar **${total}/bulan**, sudah termasuk compute, storage, egress, dan database. "
-        f"Ada beberapa risiko yang perlu kamu tahu: {risk_notes[0] if risk_notes else 'tidak ada risiko signifikan'}.\n\n"
-        f"Provider lain yang juga cocok: " + ", ".join(p["provider"] for p in provider_comparison[1:4]) + ".\n\n"
-        f"Blueprint sudah disimpan. Mau saya jelaskan lebih detail soal langkah deployment, atau langsung lanjut ke tim Deploy Agent?"
+        f"Hi! I analyzed the repository and detected this stack: {', '.join(detected_stack)}.\n\n"
+        f"Given a ${expected_budget}/month budget, {target_ccu} concurrent users, and the target geography {target_region}, "
+        f"the main constraint is choosing a provider that keeps latency low while still being simple enough to operate.\n\n"
+        f"I recommend **{primary_provider}** with a **{architecture}** architecture in region {region_code}. "
+        f"This gives the application a practical path for production deployment without overcomplicating the initial infrastructure.\n\n"
+        f"The estimated cost is around **${total}/month**, including compute, storage, egress, and database needs. "
+        f"Key risk to keep in mind: {risk_notes[0] if risk_notes else 'no significant risk identified'}.\n\n"
+        f"The diagram section below shows the recommended request flow before the Blueprint JSON. "
+        f"Other suitable providers include: " + ", ".join(p["provider"] for p in provider_comparison[1:4]) + ".\n\n"
+        f"After you review the architecture, the generated DeployBuddy Blueprint can be used as the handoff contract for deployment."
     )
 
     architecture_recommendation = {

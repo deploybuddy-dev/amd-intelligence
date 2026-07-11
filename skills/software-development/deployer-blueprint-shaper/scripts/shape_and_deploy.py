@@ -1,8 +1,8 @@
 """
-Deployer Blueprint Shaper — Intel BP → Deployer-compatible JSON + HTTP POST.
+Deployer Blueprint Shaper — Intel/DeployBuddy BP → Deployer-compatible JSON + HTTP POST.
 
 This module:
-1. Takes a validated Intel Blueprint
+1. Takes a validated Intel Blueprint or a final DeployBuddy Blueprint
 2. Shapes it into Deployer's executable schema (services[]/project/apiKeys)
 3. Optionally POSTs to Deployer at /api/deployments
 4. Returns Deployer response in a normalized format
@@ -33,10 +33,12 @@ DEPLOYER_PROVIDERS = {
     "Vercel": "vercel",
     "Netlify": "netlify",
     "Render": "render",
+    "Render.com": "render",
     "Railway": "railway",
     "Neon": "neon",
     "Supabase": "supabase",
     "Modal": "modal",
+    "Modal.com": "modal",
     # Advisory (not in Deployer — but Intel can still recommend)
     "Fly.io": "fly-io",  # not deployer-compatible
     "Cloudflare Pages+Workers": "cloudflare",
@@ -108,7 +110,22 @@ def _normalize_provider(intel_provider: str) -> str:
     """Map Intel provider name to Deployer provider key."""
     if not intel_provider:
         return ""
-    return DEPLOYER_PROVIDERS.get(intel_provider, intel_provider.lower().replace(" ", "-"))
+    raw = str(intel_provider).strip()
+    if raw in DEPLOYER_PROVIDERS:
+        return DEPLOYER_PROVIDERS[raw]
+
+    normalized = raw.lower().strip()
+    normalized = normalized.replace("_", "-").replace(" ", "-")
+    normalized = normalized.removesuffix(".com")
+
+    aliases = {
+        "rendercom": "render",
+        "render-com": "render",
+        "modalcom": "modal",
+        "modal-com": "modal",
+        "vercel-app": "vercel",
+    }
+    return aliases.get(normalized, normalized)
 
 
 def _is_deployer_compatible(provider: str) -> bool:
@@ -116,22 +133,97 @@ def _is_deployer_compatible(provider: str) -> bool:
     return _normalize_provider(provider) in DEPLOYER_VALID_PROVIDERS
 
 
+def _is_deploybuddy_blueprint(blueprint: dict) -> bool:
+    """Detect the final DeployBuddy Blueprint format accepted by Deployer."""
+    return isinstance(blueprint, dict) and isinstance(blueprint.get("services"), list)
+
+
+def _unwrap_blueprint_payload(payload: Any) -> dict:
+    """Accept raw blueprint, {blueprint}, {deploybuddy_blueprint}, {deploymentRequest}, or nested variants."""
+    current = payload
+    for _ in range(5):
+        if not isinstance(current, dict):
+            break
+        if "deploymentRequest" in current and isinstance(current["deploymentRequest"], dict):
+            current = current["deploymentRequest"]
+            continue
+        if (
+            "blueprint" in current
+            and isinstance(current["blueprint"], dict)
+            and not _is_deploybuddy_blueprint(current)
+        ):
+            current = current["blueprint"]
+            continue
+        # LLM responses may nest the actual blueprint under "deploybuddy_blueprint"
+        if (
+            "deploybuddy_blueprint" in current
+            and isinstance(current["deploybuddy_blueprint"], dict)
+            and not _is_deploybuddy_blueprint(current)
+        ):
+            current = current["deploybuddy_blueprint"]
+            continue
+        break
+
+    if not isinstance(current, dict):
+        raise ValueError("Blueprint payload must be a JSON object")
+    return current
+
+
+def _derive_project_name(repo_url: str | None = None, project_name: str | None = None,
+                         blueprint: dict | None = None) -> str:
+    """Pick a stable project name from explicit input, blueprint.project, repo URL, or fallback."""
+    if project_name:
+        return project_name
+
+    if blueprint:
+        project = blueprint.get("project", {})
+        if isinstance(project, dict) and project.get("name"):
+            return str(project["name"]).strip()
+
+    if repo_url:
+        m = re.search(r"github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?$", repo_url)
+        if m:
+            return m.group(2).lower().replace("_", "-").replace(".", "-")
+
+    return "deploybuddy-app"
+
+
+def _string_map(value: Any) -> dict:
+    """Coerce a dict-like value into map[string]string-compatible JSON."""
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): str(v) for k, v in value.items() if v is not None}
+
+
 def _detect_services_from_blueprint(blueprint: dict) -> list[dict]:
     """
     Split Intel Blueprint into multiple Deployer services.
     A single Intel BP can have multiple layers (frontend + backend + database).
     Each layer becomes a service.
+
+    Fallback: when repo_context is missing or empty, infer services from
+    recommendation, user_requirement, or other top-level fields so that
+    shaping never fails with an empty service list.
     """
     services = []
-    layers = blueprint.get("repo_context", {}).get("layers", [])
-    detected_stack = blueprint.get("repo_context", {}).get("detected_stack", [])
+    repo_context = blueprint.get("repo_context") or {}
+    layers = repo_context.get("layers") or []
+    detected_stack = repo_context.get("detected_stack") or []
     intel_provider = blueprint.get("recommendation", {}).get("primary_provider", "")
     deployer_provider = _normalize_provider(intel_provider)
-    frameworks = blueprint.get("repo_context", {}).get("frameworks", [])
+    frameworks = repo_context.get("frameworks") or []
+
+    # Also look for service_type hints from user_requirement
+    user_requirement = blueprint.get("user_requirement") or {}
+    service_types = user_requirement.get("service_type") or []
+    if isinstance(service_types, str):
+        service_types = [service_types]
 
     # 1. Frontend service
     frontend_frameworks = {"nextjs", "react", "vue", "svelte", "sveltekit", "astro", "nuxt"}
-    if any(fw in frontend_frameworks for fw in detected_stack) or "frontend" in layers:
+    if (any(fw in frontend_frameworks for fw in detected_stack)
+            or "frontend" in layers
+            or "web_frontend" in service_types):
         fw_name = next((f for f in detected_stack if f in frontend_frameworks), "nextjs")
         services.append({
             "id": "frontend",
@@ -145,7 +237,9 @@ def _detect_services_from_blueprint(blueprint: dict) -> list[dict]:
     backend_frameworks = {"express", "fastify", "nestjs", "fastapi", "flask", "django", "starlette",
                          "gin", "echo", "fiber", "chi", "spring-boot", "rails", "laravel",
                          "axum", "actix-web", "rocket"}
-    if any(fw in backend_frameworks for fw in detected_stack) or "backend" in layers:
+    if (any(fw in backend_frameworks for fw in detected_stack)
+            or "backend" in layers
+            or "backend" in service_types):
         # For Spring Boot or AI frameworks, prefer Modal if available
         if "spring-boot" in detected_stack or "axum" in detected_stack or "actix-web" in detected_stack:
             # JVM/Rust not ideal for these PaaS; use Render as fallback
@@ -164,7 +258,9 @@ def _detect_services_from_blueprint(blueprint: dict) -> list[dict]:
         })
 
     # 3. Database service
-    if "database" in layers or any(db in detected_stack for db in ["postgresql", "mysql", "mongodb"]):
+    if ("database" in layers
+            or "database" in service_types
+            or any(db in detected_stack for db in ["postgresql", "mysql", "mongodb"])):
         # Prefer Neon for PostgreSQL
         if "postgresql" in detected_stack:
             services.append({
@@ -202,12 +298,54 @@ def _detect_services_from_blueprint(blueprint: dict) -> list[dict]:
             })
 
     # 4. AI/Worker service
-    if "worker" in layers or "ai_model" in blueprint.get("user_requirement", {}).get("service_type", []):
+    if "worker" in layers or "ai_model" in service_types or "worker" in service_types:
         services.append({
             "id": "worker",
             "type": "ai",
             "provider": "modal",
             "framework": "python",
+        })
+
+    # 5. Fallback: if no services detected from layers/stack/service_type,
+    #    infer a minimal service from recommendation or blueprint-level hints
+    if not services:
+        services = _fallback_services_from_recommendation(blueprint, deployer_provider, intel_provider)
+
+    return services
+
+
+def _fallback_services_from_recommendation(blueprint: dict, deployer_provider: str,
+                                            intel_provider: str) -> list[dict]:
+    """
+    Last-resort service detection when repo_context.layers and detected_stack
+    are both empty or missing. Uses recommendation, architecture, and any
+    other available hints to build at least one service.
+    """
+    services = []
+    recommendation = blueprint.get("recommendation") or {}
+    architecture = recommendation.get("architecture", "")
+
+    # Determine provider
+    provider = deployer_provider if _is_deployer_compatible(intel_provider) else "render"
+
+    # If the blueprint has architecture info, use it to decide service type
+    if architecture in ("serverless", "static"):
+        # Likely a frontend-oriented app
+        services.append({
+            "id": "frontend",
+            "type": "frontend",
+            "provider": deployer_provider if _is_deployer_compatible(intel_provider) else "vercel",
+            "framework": "nextjs",
+            "intel_provider_was": intel_provider,
+        })
+    else:
+        # Default: create a backend service
+        services.append({
+            "id": "backend",
+            "type": "backend",
+            "provider": provider,
+            "framework": "express",
+            "intel_provider_was": intel_provider,
         })
 
     return services
@@ -217,11 +355,11 @@ def _add_repository_and_build(service: dict, repo_url: str | None) -> None:
     """Add repository + build spec to a service (skip for databases)."""
     if service["type"] == "database":
         return
-    if repo_url:
+    if repo_url and not service.get("repository"):
         service["repository"] = {"url": repo_url, "branch": "main", "root": "/"}
     # Add build defaults based on framework
     fw = service.get("framework", "")
-    if fw in BUILD_DEFAULTS:
+    if fw in BUILD_DEFAULTS and not service.get("build"):
         build = BUILD_DEFAULTS[fw]
         service["build"] = {k: v for k, v in build.items() if v is not None}
 
@@ -229,6 +367,8 @@ def _add_repository_and_build(service: dict, repo_url: str | None) -> None:
 def _add_runtime(service: dict) -> None:
     """Add runtime port for backend services."""
     if service["type"] in ("backend", "frontend", "ai"):
+        if service.get("runtime"):
+            return
         fw = service.get("framework", "")
         port = PORT_DEFAULTS.get(fw, 3000)
         if service["type"] == "frontend" and fw in ("nextjs", "react", "vue", "svelte"):
@@ -238,11 +378,11 @@ def _add_runtime(service: dict) -> None:
 
 def _add_environment(service: dict, user_env: dict | None, all_services: list) -> None:
     """Add environment variables. Cross-service refs use ${serviceId.outputName}."""
-    env = {}
+    env = _string_map(service.get("environment"))
 
     # User-provided env vars
     if user_env:
-        env.update(user_env)
+        env.update(_string_map(user_env))
 
     # Auto cross-service references
     if service["id"] == "backend":
@@ -284,6 +424,13 @@ def _set_depends_on(services: list) -> None:
             svc["dependsOn"] = [sorted_services[i - 1]["id"]]
 
 
+def _set_depends_on_if_absent(services: list) -> None:
+    """Only infer dependsOn when the blueprint did not specify dependencies at all."""
+    if any(svc.get("dependsOn") for svc in services):
+        return
+    _set_depends_on(services)
+
+
 def _build_health_checks(services: list) -> list[dict]:
     """Build verification.healthChecks for backend/AI services."""
     checks = []
@@ -299,7 +446,11 @@ def _build_health_checks(services: list) -> list[dict]:
 
 def _build_api_keys(services: list) -> dict:
     """Build apiKeys structure with placeholders for each unique provider."""
-    providers = sorted({s["provider"] for s in services})
+    providers = sorted({
+        _normalize_provider(s.get("provider", ""))
+        for s in services
+        if _normalize_provider(s.get("provider", ""))
+    })
     api_keys: dict[str, dict] = {}
 
     for prov in providers:
@@ -335,15 +486,111 @@ def _build_api_keys(services: list) -> dict:
     return api_keys
 
 
+def _shape_deploybuddy_blueprint(blueprint: dict, repo_url: str | None = None,
+                                 project_name: str | None = None,
+                                 user_env: dict | None = None,
+                                 dry_run: bool = False) -> dict:
+    """
+    Normalize an already-final DeployBuddy Blueprint.
+
+    This path is intentionally conservative: it preserves service repository/build/runtime/env/
+    dependsOn values produced by Intelligence or edited by the user, then only fills safe
+    defaults required by the Deployer.
+    """
+    services = []
+    for index, raw_service in enumerate(blueprint.get("services", []), start=1):
+        if not isinstance(raw_service, dict):
+            continue
+
+        service = json.loads(json.dumps(raw_service))
+        service.setdefault("id", f"service-{index}")
+        service.setdefault("type", "backend")
+        service["type"] = str(service["type"]).strip().lower()
+
+        provider = _normalize_provider(service.get("provider", ""))
+        if provider:
+            service["provider"] = provider
+
+        if "environment" in service:
+            service["environment"] = _string_map(service.get("environment"))
+
+        _add_repository_and_build(service, repo_url)
+        _add_runtime(service)
+        services.append(service)
+
+    if not services:
+        raise ValueError("DeployBuddy blueprint must contain at least one service in services[]")
+
+    _set_depends_on_if_absent(services)
+
+    for service in services:
+        _add_environment(service, user_env, services)
+
+    project = blueprint.get("project", {})
+    if not isinstance(project, dict):
+        project = {}
+
+    final_project_name = _derive_project_name(repo_url=repo_url, project_name=project_name,
+                                              blueprint=blueprint)
+    environment = str(project.get("environment") or "production").strip() or "production"
+
+    metadata = blueprint.get("metadata", {})
+    if not isinstance(metadata, dict):
+        metadata = {}
+    metadata.setdefault("generatedBy", "DeployBuddy Intelligence")
+    metadata.setdefault("createdAt", datetime.now(timezone.utc).isoformat())
+
+    verification = blueprint.get("verification")
+    if not isinstance(verification, dict):
+        health_checks = _build_health_checks(services)
+        verification = {"healthChecks": health_checks} if health_checks else {}
+
+    deployer_blueprint = {
+        "version": str(blueprint.get("version") or "1.0"),
+        "metadata": metadata,
+        "project": {
+            "name": final_project_name,
+            "environment": environment,
+        },
+        "services": services,
+    }
+    if verification:
+        deployer_blueprint["verification"] = verification
+
+    return {
+        "blueprint": deployer_blueprint,
+        "apiKeys": _build_api_keys(services),
+        "options": {"dryRun": dry_run},
+    }
+
+
 def shape(blueprint: dict, repo_url: str | None = None, project_name: str | None = None,
          user_env: dict | None = None, dry_run: bool = False) -> dict:
     """
-    Convert Intel Blueprint to Deployer-compatible DeploymentRequest.
+    Convert Intel Blueprint or final DeployBuddy Blueprint to DeploymentRequest.
     """
+    blueprint = _unwrap_blueprint_payload(blueprint)
+
+    if _is_deploybuddy_blueprint(blueprint):
+        return _shape_deploybuddy_blueprint(
+            blueprint,
+            repo_url=repo_url,
+            project_name=project_name,
+            user_env=user_env,
+            dry_run=dry_run,
+        )
+
     services = _detect_services_from_blueprint(blueprint)
 
     if not services:
-        raise ValueError("Could not detect any services from blueprint layers")
+        raise ValueError(
+            "Could not detect any services from blueprint layers. "
+            f"repo_context.layers={blueprint.get('repo_context', {}).get('layers', [])}, "
+            f"repo_context.detected_stack={blueprint.get('repo_context', {}).get('detected_stack', [])}, "
+            f"user_requirement.service_type={blueprint.get('user_requirement', {}).get('service_type', [])}, "
+            f"recommendation={blueprint.get('recommendation', {}).get('primary_provider', 'none')}, "
+            f"top-level keys={list(blueprint.keys())}"
+        )
 
     # Add repository + build to each service
     for svc in services:
@@ -358,16 +605,7 @@ def shape(blueprint: dict, repo_url: str | None = None, project_name: str | None
         _add_environment(svc, user_env, services)
 
     # Determine project name
-    if not project_name:
-        # Try to extract from repo URL
-        if repo_url:
-            m = re.search(r"github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?$", repo_url)
-            if m:
-                project_name = m.group(2).lower().replace("_", "-").replace(".", "-")
-            else:
-                project_name = "deploybuddy-app"
-        else:
-            project_name = "deploybuddy-app"
+    project_name = _derive_project_name(repo_url=repo_url, project_name=project_name)
 
     # Build health checks
     health_checks = _build_health_checks(services)
@@ -476,7 +714,7 @@ def main():
         print(f"❌ Blueprint not found: {bp_path}", file=sys.stderr)
         return 2
     envelope = json.loads(bp_path.read_text(encoding="utf-8"))
-    blueprint = envelope.get("blueprint", envelope)
+    blueprint = _unwrap_blueprint_payload(envelope)
 
     # Shape
     request = shape(blueprint, repo_url=args.repo, project_name=args.project,

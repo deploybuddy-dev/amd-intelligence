@@ -57,7 +57,7 @@ User Prompt
   → Prompt Composer (prompt-composer)
   → LLM (one request, single call per cycle)
   → Structured Response
-       → Chat Response (Bahasa Indonesia)
+       → Chat Response (English)
        → Architecture Recommendation
        → Visualization Data
        → Cost Estimation
@@ -93,7 +93,7 @@ between them is `deployer-blueprint-shaper` (see
 Quick command to push a Blueprint to Deployer:
 
 ```bash
-python scripts/shape_and_deploy.py \
+python skills/software-development/deployer-blueprint-shaper/scripts/shape_and_deploy.py \
   --blueprint ~/.deploybuddy/blueprints/bp_xxx.json \
   --repo https://github.com/me/myapp \
   --save --post
@@ -105,7 +105,7 @@ The orchestrator supports a chat mode that does NOT generate a Blueprint.
 Use this for general questions:
 
 ```bash
-python scripts/run_intel_flow.py \
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
   --mode chat \
   --prompt "apa itu Vercel?"
 ```
@@ -116,7 +116,7 @@ Intel uses a deterministic mock by default. To use a real LLM:
 
 ```bash
 export GROQ_API_KEY="gsk_..."
-python scripts/run_intel_flow.py \
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
   --mode auto \
   --local /path/to/repo \
   --no-mock
@@ -132,7 +132,7 @@ between them is `deployer-blueprint-shaper` (see
 Quick command to push a Blueprint to Deployer:
 
 ```bash
-python scripts/shape_and_deploy.py \
+python skills/software-development/deployer-blueprint-shaper/scripts/shape_and_deploy.py \
   --blueprint ~/.deploybuddy/blueprints/bp_xxx.json \
   --repo https://github.com/me/myapp \
   --save --post
@@ -144,7 +144,7 @@ The orchestrator supports a chat mode that does NOT generate a Blueprint.
 Use this for general questions:
 
 ```bash
-python scripts/run_intel_flow.py \
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
   --mode chat \
   --prompt "apa itu Vercel?"
 ```
@@ -159,7 +159,7 @@ Intel uses a deterministic mock by default. To use a real LLM:
 
 ```bash
 export GROQ_API_KEY="gsk_..."
-python scripts/run_intel_flow.py \
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
   --mode auto \
   --local /path/to/repo \
   --no-mock
