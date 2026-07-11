@@ -155,6 +155,94 @@ RUST_FRAMEWORKS = {
 }
 
 
+class SourceAcquisitionError(RuntimeError):
+    """A repository could not be cloned for stack analysis."""
+
+    def __init__(self, code: str, message: str, remediation: str):
+        self.code = code
+        self.remediation = remediation
+        super().__init__(message)
+
+
+def _safe_git_error(stderr: str) -> str:
+    """Keep useful Git diagnostics without leaking credentials from URLs."""
+    cleaned = re.sub(
+        r"https://[^/@\s]+@github\.com/",
+        "https://github.com/",
+        (stderr or "").strip(),
+        flags=re.IGNORECASE,
+    )
+    return cleaned[-800:] if cleaned else "Git exited without an error message."
+
+
+def _classify_clone_failure(repo_url: str, stderr: str) -> SourceAcquisitionError:
+    detail = _safe_git_error(stderr)
+    lowered = detail.lower()
+    if any(marker in lowered for marker in (
+        "repository not found",
+        "authentication failed",
+        "could not read username",
+        "permission denied",
+    )):
+        return SourceAcquisitionError(
+            "REPOSITORY_ACCESS_DENIED",
+            f"DeployBuddy cannot access the repository {repo_url}. Git reported: {detail}",
+            "Confirm that the repository URL is correct and publicly accessible. Private repository authentication is not configured in this MVP.",
+        )
+    if any(marker in lowered for marker in (
+        "could not resolve host",
+        "failed to connect",
+        "connection timed out",
+        "network is unreachable",
+        "tls",
+    )):
+        return SourceAcquisitionError(
+            "REPOSITORY_NETWORK_ERROR",
+            f"DeployBuddy could not reach the Git host for {repo_url}. Git reported: {detail}",
+            "Retry after the backend network is healthy. The Blueprint configuration does not need to change.",
+        )
+    return SourceAcquisitionError(
+        "REPOSITORY_CLONE_FAILED",
+        f"DeployBuddy could not clone {repo_url}. Git reported: {detail}",
+        "Verify the repository URL and retry. If the repository is private, make it public for the MVP or configure repository authentication.",
+    )
+
+
+def _clone_with_git(repo_url: str, target: Path) -> None:
+    """Clone a repository shallowly, retrying common Render HTTP/2 failures."""
+    environment = os.environ.copy()
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    attempts = [
+        ["git", "clone", "--depth", "1", repo_url, str(target)],
+        [
+            "git", "-c", "http.version=HTTP/1.1", "clone",
+            "--depth", "1", "--filter=blob:none", repo_url, str(target),
+        ],
+    ]
+    errors = []
+    for index, command in enumerate(attempts):
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=environment,
+            )
+        except subprocess.TimeoutExpired as error:
+            errors.append(f"attempt {index + 1}: clone timed out after {error.timeout}s")
+            continue
+        if result.returncode == 0:
+            return
+        errors.append(f"attempt {index + 1}: {_safe_git_error(result.stderr)}")
+
+    failure = _classify_clone_failure(repo_url, " | ".join(errors))
+    shutil.rmtree(target.parent, ignore_errors=True)
+    raise failure
+
+
 def acquire_source(repo_url: str | None, local_path: str | None) -> tuple[Path, bool]:
     """Returns (repo_root, is_temp). Caller cleans up if is_temp."""
     if local_path:
@@ -175,16 +263,10 @@ def acquire_source(repo_url: str | None, local_path: str | None) -> tuple[Path, 
         )
         if result.returncode != 0:
             _log(f"gh clone failed: {result.stderr.strip()}; falling back to git")
-            subprocess.run(
-                ["git", "clone", "--depth", "1", repo_url, str(target)],
-                check=True, capture_output=True, timeout=60,
-            )
+            _clone_with_git(repo_url, target)
     elif shutil.which("git"):
         _log(f"cloning via git: {repo_url}")
-        subprocess.run(
-            ["git", "clone", "--depth", "1", repo_url, str(target)],
-            check=True, capture_output=True, timeout=60,
-        )
+        _clone_with_git(repo_url, target)
     else:
         raise RuntimeError("Neither gh nor git is available in PATH")
 
@@ -1576,6 +1658,20 @@ def main() -> int:
                              service_type=args.service_type, provider=args.provider, project=args.project,
                              follow_up=args.follow_up, use_mock=not args.no_mock,
                              auto_deploy=args.auto_deploy)
+    except SourceAcquisitionError as error:
+        result = {
+            "ok": False,
+            "mode": args.mode,
+            "error": error.code,
+            "message": str(error),
+            "remediation": error.remediation,
+        }
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Repository analysis failed: {error}")
+            print(f"Remediation: {error.remediation}")
+        return 1
     except Exception:
         traceback.print_exc()
         return 2
