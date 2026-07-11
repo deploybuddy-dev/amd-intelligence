@@ -13,7 +13,7 @@ User (chat / CLI)
   │  1. Detect stack (stack-detector)
   │  2. Build ComposedContext (context-builder)
   │  3. Compose prompt (prompt-composer)
-  │  4. Call LLM (Groq or mock)
+  │  4. Call LLM (Fireworks → Groq → mock)
   │  5. Validate Blueprint (blueprint-validator)
   │  6. Save Blueprint (blueprint-persistence)
   │

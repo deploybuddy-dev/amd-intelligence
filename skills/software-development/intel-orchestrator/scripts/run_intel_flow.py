@@ -628,17 +628,38 @@ Make visualization_data complete enough for the application to render a Mermaid 
 
 def call_llm(prompt: dict, use_mock: bool = True) -> dict:
     """
-    Call LLM. Default: mock. With --no-mock, try Groq first.
+    Call LLM. Default: mock. With --no-mock, prefer Fireworks and use Groq
+    as the fallback real provider.
     """
-    if use_mock or not _groq_available():
+    if use_mock:
         return _mock_llm_response(prompt)
-    # Real LLM via Groq
-    try:
-        return _groq_llm_response(prompt)
-    except Exception as e:
-        # If Groq fails for any reason, fall back to mock with a warning
-        _log(f"Groq LLM call failed ({type(e).__name__}: {e}), falling back to mock")
-        return _mock_llm_response(prompt)
+
+    provider_errors = []
+    if _fireworks_available():
+        try:
+            return _fireworks_llm_response(prompt)
+        except Exception as error:
+            provider_errors.append(f"Fireworks: {type(error).__name__}: {error}")
+            _log(f"Fireworks LLM call failed ({type(error).__name__}: {error}); trying Groq")
+    else:
+        provider_errors.append("Fireworks: FIREWORKS_API_KEY not set")
+
+    if _groq_available():
+        try:
+            return _groq_llm_response(prompt)
+        except Exception as error:
+            provider_errors.append(f"Groq: {type(error).__name__}: {error}")
+            _log(f"Groq LLM call failed ({type(error).__name__}: {error}); falling back to mock")
+    else:
+        provider_errors.append("Groq: GROQ_API_KEY not set")
+
+    _log("No real LLM provider succeeded: " + " | ".join(provider_errors))
+    return _mock_llm_response(prompt)
+
+
+def _fireworks_available() -> bool:
+    """Check if Fireworks is configured (env var set)."""
+    return bool(os.environ.get("FIREWORKS_API_KEY", "").strip())
 
 
 def _groq_available() -> bool:
@@ -683,6 +704,29 @@ def _groq_llm_response(prompt: dict) -> dict:
         # Clean up import
         if "groq_client" in _sys.modules:
             del _sys.modules["groq_client"]
+
+
+def _fireworks_llm_response(prompt: dict) -> dict:
+    """Call Fireworks and parse response into Structured Response."""
+    import sys as _sys
+    llm_skill = _groq_skill_path()
+    if not llm_skill:
+        raise RuntimeError("LLM client skill not found in repo or Hermes profile")
+    _sys.path.insert(0, str(llm_skill))
+    try:
+        import fireworks_client
+        import groq_client
+        raw = fireworks_client.fireworks_chat_completion(
+            system_prompt=prompt["system_prompt"],
+            user_prompt=prompt["user_prompt"],
+        )
+        structured = groq_client.parse_blueprint_response(raw)
+        _log(f"Fireworks LLM response: {list(structured.keys())}")
+        return structured
+    finally:
+        for module_name in ("fireworks_client", "groq_client"):
+            if module_name in _sys.modules:
+                del _sys.modules[module_name]
 
 
 def _hermes_available() -> bool:
@@ -1043,71 +1087,87 @@ def load_latest_blueprint() -> dict | None:
 def _run_chat_mode(args, user_prompt: str = "") -> dict:
     """
     Chat mode: respond to user question without generating Blueprint.
-    Uses LLM (Groq) if available, otherwise returns a friendly default response.
+    Uses Fireworks first, then Groq, then the friendly mock response.
     """
     user_prompt = user_prompt or (args.prompt or "halo").strip()
     _log(f"=== CHAT MODE ===")
     _log(f"User prompt: {user_prompt}")
 
     provider = "mock"
-    fallback_reason = ""
-    force_groq = bool(getattr(args, "no_mock", False))
+    provider_errors = []
+    force_real_llm = bool(getattr(args, "no_mock", False))
+    config_context = f"\n[User Configuration Context]\n- Budget: USD {getattr(args, 'budget', 20)}\n- CCU: {getattr(args, 'ccu', 100)}\n- Region: {getattr(args, 'region', 'ap-southeast')}\n- Geography: {getattr(args, 'geography', 'Indonesia')}\n- Service Type: {getattr(args, 'service_type', 'Not specified')}\n- Provider Target: {getattr(args, 'provider', 'Not specified')}\n- Project: {getattr(args, 'project', 'Not specified')}\n- Repo: {getattr(args, 'repo', getattr(args, 'local', 'Not specified'))}\n"
+    system_prompt = (
+        "You are DeployBuddy Intelligence, a helpful and friendly AI deployment assistant. "
+        "The user is chatting, not requesting an actual deployment. Answer in English, max 2-3 paragraphs, "
+        "with a friendly and practical tone. Always consider [User Configuration Context] if the user asks about cost, specs, or recommendations. "
+        "Never expose or recommend internal Python scripts, CLI flags, terminal commands, or local runner paths to the end user. "
+        "If the user asks something you can help with "
+        "(for example, 'what is Vercel?'), answer it. If the user actually wants to deploy, remind them "
+        "to paste their repository URL in DeployBuddy, choose Architecture Advisor or Direct Deployment, review the generated Blueprint, then continue from the chat UI."
+        + config_context
+    )
 
-    # Try Groq first when explicitly requested or when the key is available.
-    if not force_groq and not _groq_available():
-        fallback_reason = "GROQ_API_KEY not set"
-        response = _mock_chat_response(user_prompt)
-    else:
+    response = None
+    if _fireworks_available():
         try:
             import sys as _sys
-            groq_skill = _groq_skill_path()
-            if not groq_skill:
-                message = "groq-llm-client skill not found in repo or Hermes profile"
-                if force_groq:
-                    return {
-                        "ok": False,
-                        "mode": "chat",
-                        "provider": "groq",
-                        "user_prompt": user_prompt,
-                        "error": "GROQ_CLIENT_NOT_FOUND",
-                        "message": message,
-                    }
-                fallback_reason = message
-                response = _mock_chat_response(user_prompt)
-            else:
-                _sys.path.insert(0, str(groq_skill))
-                import groq_client
-                config_context = f"\n[User Configuration Context]\n- Budget: USD {getattr(args, 'budget', 20)}\n- CCU: {getattr(args, 'ccu', 100)}\n- Region: {getattr(args, 'region', 'ap-southeast')}\n- Geography: {getattr(args, 'geography', 'Indonesia')}\n- Service Type: {getattr(args, 'service_type', 'Not specified')}\n- Provider Target: {getattr(args, 'provider', 'Not specified')}\n- Project: {getattr(args, 'project', 'Not specified')}\n- Repo: {getattr(args, 'repo', getattr(args, 'local', 'Not specified'))}\n"
-                system_prompt = (
-                    "You are DeployBuddy Intelligence, a helpful and friendly AI deployment assistant. "
-                    "The user is chatting, not requesting an actual deployment. Answer in English, max 2-3 paragraphs, "
-                    "with a friendly and practical tone. Always consider [User Configuration Context] if the user asks about cost, specs, or recommendations. "
-                    "Never expose or recommend internal Python scripts, CLI flags, terminal commands, or local runner paths to the end user. "
-                    "If the user asks something you can help with "
-                    "(for example, 'what is Vercel?'), answer it. If the user actually wants to deploy, remind them "
-                    "to paste their repository URL in DeployBuddy, choose Architecture Advisor or Direct Deployment, review the generated Blueprint, then continue from the chat UI."
-                    + config_context
-                )
-                raw = groq_client.groq_chat_completion(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=0.7,
-                )
-                response = raw
-                provider = "groq"
-        except Exception as e:
-            _log(f"Groq chat failed: {e}")
-            if force_groq:
-                return {
-                    "ok": False,
-                    "mode": "chat",
-                    "provider": "groq",
-                    "user_prompt": user_prompt,
-                    "error": "GROQ_CALL_FAILED",
-                    "message": str(e),
-                }
-            fallback_reason = str(e)
-            response = _mock_chat_response(user_prompt)
+            llm_skill = _groq_skill_path()
+            if not llm_skill:
+                raise RuntimeError("LLM client skill not found in repo or Hermes profile")
+            _sys.path.insert(0, str(llm_skill))
+            import fireworks_client
+            response = fireworks_client.fireworks_chat_completion(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.7,
+            )
+            provider = "fireworks"
+        except Exception as error:
+            provider_errors.append(f"Fireworks: {type(error).__name__}: {error}")
+            _log(f"Fireworks chat failed: {error}; trying Groq")
+        finally:
+            if "fireworks_client" in _sys.modules:
+                del _sys.modules["fireworks_client"]
+    else:
+        provider_errors.append("Fireworks: FIREWORKS_API_KEY not set")
+
+    if response is None and _groq_available():
+        try:
+            import sys as _sys
+            llm_skill = _groq_skill_path()
+            if not llm_skill:
+                raise RuntimeError("LLM client skill not found in repo or Hermes profile")
+            _sys.path.insert(0, str(llm_skill))
+            import groq_client
+            response = groq_client.groq_chat_completion(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.7,
+            )
+            provider = "groq"
+        except Exception as error:
+            provider_errors.append(f"Groq: {type(error).__name__}: {error}")
+            _log(f"Groq chat failed: {error}")
+        finally:
+            if "groq_client" in _sys.modules:
+                del _sys.modules["groq_client"]
+    elif response is None:
+        provider_errors.append("Groq: GROQ_API_KEY not set")
+
+    if response is None and force_real_llm:
+        message = "No real LLM provider succeeded. " + " | ".join(provider_errors)
+        return {
+            "ok": False,
+            "mode": "chat",
+            "provider": "none",
+            "user_prompt": user_prompt,
+            "error": "LLM_CALL_FAILED",
+            "message": message,
+        }
+
+    if response is None:
+        response = _mock_chat_response(user_prompt)
 
     _log(f"Chat response: {response[:100]}...")
     if not getattr(args, "json", False):
@@ -1127,8 +1187,8 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
         "user_prompt": user_prompt,
         "response": response,
     }
-    if fallback_reason:
-        result["fallback_reason"] = fallback_reason
+    if provider_errors:
+        result["fallback_reason"] = " | ".join(provider_errors)
     return result
 
 

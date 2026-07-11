@@ -1,0 +1,120 @@
+"""Offline tests for Fireworks-primary and Groq-fallback routing."""
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase, mock
+
+
+ORCHESTRATOR_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "skills"
+    / "software-development"
+    / "intel-orchestrator"
+    / "scripts"
+    / "run_intel_flow.py"
+)
+
+
+def load_orchestrator():
+    spec = importlib.util.spec_from_file_location(
+        "deploybuddy_test_orchestrator", ORCHESTRATOR_PATH
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+class LLMProviderPriorityTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.orchestrator = load_orchestrator()
+
+    @mock.patch.dict(
+        os.environ,
+        {"FIREWORKS_API_KEY": "fw-test", "GROQ_API_KEY": "groq-test"},
+    )
+    def test_fireworks_is_primary(self):
+        expected = {"provider": "fireworks"}
+        with mock.patch.object(
+            self.orchestrator,
+            "_fireworks_llm_response",
+            return_value=expected,
+        ) as fireworks_call, mock.patch.object(
+            self.orchestrator,
+            "_groq_llm_response",
+        ) as groq_call:
+            result = self.orchestrator.call_llm({}, use_mock=False)
+
+        self.assertEqual(expected, result)
+        fireworks_call.assert_called_once()
+        groq_call.assert_not_called()
+
+    @mock.patch.dict(
+        os.environ,
+        {"FIREWORKS_API_KEY": "fw-test", "GROQ_API_KEY": "groq-test"},
+    )
+    def test_groq_is_used_when_fireworks_fails(self):
+        expected = {"provider": "groq"}
+        with mock.patch.object(
+            self.orchestrator,
+            "_fireworks_llm_response",
+            side_effect=RuntimeError("fireworks unavailable"),
+        ), mock.patch.object(
+            self.orchestrator,
+            "_groq_llm_response",
+            return_value=expected,
+        ) as groq_call:
+            result = self.orchestrator.call_llm({}, use_mock=False)
+
+        self.assertEqual(expected, result)
+        groq_call.assert_called_once()
+
+    @mock.patch.dict(
+        os.environ,
+        {"FIREWORKS_API_KEY": "fw-test", "GROQ_API_KEY": "groq-test"},
+    )
+    def test_chat_mode_reports_groq_fallback(self):
+        fireworks_module = SimpleNamespace(
+            fireworks_chat_completion=mock.Mock(
+                side_effect=RuntimeError("fireworks unavailable")
+            )
+        )
+        groq_module = SimpleNamespace(
+            groq_chat_completion=mock.Mock(return_value="Groq fallback response")
+        )
+        args = SimpleNamespace(
+            prompt="Hello",
+            no_mock=True,
+            json=True,
+            budget=20,
+            ccu=100,
+            region="ap-southeast",
+            geography="Indonesia",
+            service_type="",
+            provider="",
+            project="",
+            repo="",
+            local="",
+        )
+
+        with mock.patch.object(
+            self.orchestrator,
+            "_groq_skill_path",
+            return_value=Path("."),
+        ), mock.patch.dict(
+            sys.modules,
+            {
+                "fireworks_client": fireworks_module,
+                "groq_client": groq_module,
+            },
+        ):
+            result = self.orchestrator._run_chat_mode(args)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual("groq", result["provider"])
+        self.assertEqual("Groq fallback response", result["response"])
+        self.assertIn("Fireworks", result["fallback_reason"])

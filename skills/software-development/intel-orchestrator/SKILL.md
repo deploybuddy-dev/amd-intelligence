@@ -453,40 +453,37 @@ The `intent_classifier.py` script (in `scripts/`) implements:
    and `CHAT_KEYWORDS` (e.g. "what is", "apa itu", "compare",
    "bandingkan", "?"). 8/8 deploy prompts + 8/9 chat prompts
    correctly classified in test.
-2. **LLM-based** (optional) — falls back to Groq with a one-shot
+2. **LLM-based** (optional) — uses the configured real LLM with a one-shot
    classification prompt if rule-based is uncertain. Used when
-   `is_groq_available()` and the rule-based classifier returns
+   provider when the rule-based classifier returns
    `"unknown"`.
 
 The chat-mode handler:
 - Uses a friendly mock response in English (no Blueprint).
-- If Groq is available, calls LLM with a chat-tuned system prompt
+- If a real provider is available, calls Fireworks first and Groq second
+  with a chat-tuned system prompt
   (different from the deploy-mode one — chat is conversational,
   deploy is JSON-strict).
 - Surfaces a footer with the deploy command so the user knows how
   to switch to deploy mode.
 
-## LLM backend (mock vs Groq)
+## LLM backend priority
 
-The orchestrator's LLM call supports two backends:
+The orchestrator uses this provider order:
 
 | Backend | When | How |
 |---|---|---|
-| **Mock** (default) | `--no-mock` not set, OR `GROQ_API_KEY` not in env | `run_intel_flow._mock_llm_response(prompt)` — deterministic rule-based output |
-| **Groq** | `--no-mock` AND `GROQ_API_KEY` in env | `run_intel_flow._groq_llm_response(prompt)` → calls `groq-llm-client` skill |
+| **Fireworks** | `--no-mock` AND `FIREWORKS_API_KEY` in env | Primary OpenAI-compatible provider |
+| **Groq** | Fireworks is unavailable/fails AND `GROQ_API_KEY` is set | Fallback OpenAI-compatible provider |
+| **Mock** | Real mode is not requested, or no provider succeeds in a non-forced flow | Deterministic rule-based output |
 
-The Groq path:
+The real-LLM path:
 1. Adds `groq-llm-client/scripts/` to `sys.path` dynamically.
-2. Calls `groq_client.groq_chat_completion(system_prompt, user_prompt)`.
-3. Parses response with `groq_client.parse_blueprint_response(raw)` —
+2. Calls `fireworks_client.fireworks_chat_completion(...)` first.
+3. If Fireworks fails, calls `groq_client.groq_chat_completion(...)`.
+4. Parses response with `groq_client.parse_blueprint_response(raw)` —
    handles markdown fences, prose, missing fields.
-4. Maps Groq exceptions to structured errors:
-   - `GroqAuthError` (401/403) → log + fallback to mock
-   - `GroqRateLimitError` (429) → log + fallback to mock
-   - `GroqServerError` (5xx) → log + fallback to mock
-   - `LLMResponseParseError` → log + fallback to mock
-5. **Always falls back to mock on any error** — so a bad Groq key
-   doesn't break the demo.
+5. Uses the mock only after both real providers fail in non-forced flows.
 
 The mock path:
 - Deterministic (same input → same output).

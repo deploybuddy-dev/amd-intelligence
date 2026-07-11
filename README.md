@@ -110,11 +110,13 @@ python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py 
   --prompt "apa itu Vercel?"
 ```
 
-## Real LLM (Groq)
+## Real LLM (Fireworks primary, Groq fallback)
 
 Intel uses a deterministic mock by default. To use a real LLM:
 
 ```bash
+export FIREWORKS_API_KEY="fw_..."
+export FIREWORKS_MODEL="accounts/fireworks/models/deepseek-v3p1"
 export GROQ_API_KEY="gsk_..."
 python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
   --mode auto \
@@ -153,11 +155,13 @@ Auto-detection (default): if the prompt contains deploy keywords
 ("deploy", "jalankan", etc.), Intel runs the full Blueprint flow.
 Otherwise, it responds in chat mode.
 
-## Real LLM (Groq)
+## Real LLM (Fireworks primary, Groq fallback)
 
 Intel uses a deterministic mock by default. To use a real LLM:
 
 ```bash
+export FIREWORKS_API_KEY="fw_..."
+export FIREWORKS_MODEL="accounts/fireworks/models/deepseek-v3p1"
 export GROQ_API_KEY="gsk_..."
 python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
   --mode auto \
@@ -165,9 +169,10 @@ python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py 
   --no-mock
 ```
 
-The `groq-llm-client` skill wraps Groq's OpenAI-compatible API. If
-Groq fails (auth error, rate limit, etc.), Intel falls back to the
-mock automatically.
+Fireworks and Groq both use OpenAI-compatible APIs. Intelligence calls
+Fireworks first. If Fireworks is missing, rate-limited, or returns an error,
+it automatically tries Groq. The deterministic mock remains the final
+fallback for non-forced flows.
 
 ## Test status
 
