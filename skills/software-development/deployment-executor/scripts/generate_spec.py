@@ -10,17 +10,14 @@ Output: JSON spec written to ~/.deploybuddy/blueprints/spec_xxx.json
 
 import argparse
 import json
-import os
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
-# Add this skill's dir to path so we can import provider_specs
-SCRIPT_DIR = Path(__file__).parent.resolve()
-sys.path.insert(0, str(SCRIPT_DIR))
-
-from provider_specs import get_provider_spec, list_providers, PROVIDER_SPECS  # noqa: E402
+from blueprint_validation import validate_blueprint
+from provider_specs import get_provider_spec, list_providers
 
 
 BLUEPRINTS_DIR = Path.home() / ".deploybuddy/blueprints"
@@ -28,14 +25,20 @@ BLUEPRINTS_DIR = Path.home() / ".deploybuddy/blueprints"
 
 def _detect_project_name(blueprint: dict) -> str:
     """Derive a project name from the blueprint (repo URL > detected_stack)."""
-    repo = blueprint.get("repo_context", {}).get("repo_url") or ""
-    m = re.search(r"github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?$", repo)
-    if m:
-        return m.group(2).lower().replace("_", "-").replace(".", "-")
-    stack = blueprint.get("repo_context", {}).get("detected_stack", [])
-    if stack:
-        return f"{stack[0]}-app"
-    return "deploybuddy-app"
+    repo = _github_repo(blueprint)
+    source = repo.split("/")[1] if repo else f"{blueprint['repo_context']['detected_stack'][0]}-app"
+    return re.sub(r"[^a-z0-9-]+", "-", source.lower()).strip("-") or "deploybuddy-app"
+
+
+def _github_repo(blueprint: dict) -> str | None:
+    repo = blueprint["repo_context"].get("repo_url")
+    if not isinstance(repo, str):
+        return None
+    match = re.fullmatch(
+        r"(?:https?://(?:www\.)?github\.com/|git@github\.com:)([a-zA-Z0-9-]+/[a-zA-Z0-9._-]+)/*",
+        repo, flags=re.IGNORECASE,
+    )
+    return match.group(1).removesuffix(".git") if match else None
 
 
 def _make_env_vars(blueprint: dict) -> list[dict]:
@@ -43,19 +46,19 @@ def _make_env_vars(blueprint: dict) -> list[dict]:
     env_vars = []
     # Common ones per stack
     stack = blueprint.get("repo_context", {}).get("detected_stack", [])
-    if any(db in stack for db in ["postgresql", "mysql", "mongodb"]):
-        env_vars.append({
-            "key": "DATABASE_URL",
-            "value_ref": "${USER_DATABASE_URL}",
-            "secret": True,
-            "how_to_get": "From your managed database provider dashboard",
-        })
     if "neondatabase" in stack or "neon" in stack:
         env_vars.append({
             "key": "DATABASE_URL",
             "value_ref": "${USER_NEON_DATABASE_URL}",
             "secret": True,
             "how_to_get": "https://console.neon.tech → your project → Connection string",
+        })
+    elif any(db in stack for db in ["postgresql", "mysql", "mongodb"]):
+        env_vars.append({
+            "key": "DATABASE_URL",
+            "value_ref": "${USER_DATABASE_URL}",
+            "secret": True,
+            "how_to_get": "From your managed database provider dashboard",
         })
     if "supabase" in stack:
         env_vars.append({
@@ -75,8 +78,8 @@ def _make_env_vars(blueprint: dict) -> list[dict]:
     return env_vars
 
 
-def _fill_template(obj, project_name: str, env_vars: list) -> object:
-    """Recursively replace ${VAR} placeholders with concrete values."""
+def _fill_template(obj, project_name: str, region: str, github_repo: str | None) -> object:
+    """Fill Blueprint values and preserve references the Deploy Agent resolves."""
     if isinstance(obj, str):
         # Replace known placeholders
         result = obj
@@ -86,9 +89,10 @@ def _fill_template(obj, project_name: str, env_vars: list) -> object:
         result = result.replace("${SERVICE_ID}", f"<set after first deploy>")
         result = result.replace("${DEPLOYMENT_ID}", "<filled by deploy agent>")
         result = result.replace("${DEPLOY_ID}", "<filled by deploy agent>")
-        result = result.replace("${GITHUB_REPO}", "<set from blueprint.repo_url>")
-        result = result.replace("${REGION}", "<from blueprint>")
-        result = result.replace("${AWS_REGION}", "<from blueprint>")
+        if github_repo:
+            result = result.replace("${GITHUB_REPO}", github_repo)
+        result = result.replace("${REGION}", region)
+        result = result.replace("${AWS_REGION}", region)
         result = result.replace("${CLUSTER_NAME}", f"{project_name}-cluster")
         result = result.replace("${APP_ID}", "<from dashboard>")
         result = result.replace("${SERVER_NAME}", f"{project_name}-server")
@@ -110,9 +114,9 @@ def _fill_template(obj, project_name: str, env_vars: list) -> object:
         result = result.replace("${GCP_ACCESS_TOKEN}", "<from gcloud auth>")
         return result
     elif isinstance(obj, dict):
-        return {k: _fill_template(v, project_name, env_vars) for k, v in obj.items()}
+        return {k: _fill_template(v, project_name, region, github_repo) for k, v in obj.items()}
     elif isinstance(obj, list):
-        return [_fill_template(v, project_name, env_vars) for v in obj]
+        return [_fill_template(v, project_name, region, github_repo) for v in obj]
     return obj
 
 
@@ -131,40 +135,44 @@ def _render_env_in_body(body: object, env_vars: list) -> object:
 
 def generate_spec(blueprint: dict, provider_override: str | None = None) -> dict:
     """Generate the deployment executor spec for a Blueprint."""
-    provider_name = provider_override or blueprint.get("recommendation", {}).get("primary_provider")
-    if not provider_name:
-        raise ValueError("No primary_provider in blueprint; cannot generate spec")
+    findings = validate_blueprint(blueprint)["validation_result"]["findings"]
+    fatal_messages = [item["message"] for item in findings if item["severity"] == "FATAL"]
+    if fatal_messages:
+        raise ValueError("Blueprint validation failed: " + " | ".join(fatal_messages))
+
+    recommendation = blueprint["recommendation"]
+    provider_name = provider_override or recommendation["primary_provider"]
+    region = recommendation["region"]
+    if not re.fullmatch(r"[A-Za-z0-9-]+", region):
+        raise ValueError("Invalid recommendation.region: expected a region code")
 
     provider_spec = get_provider_spec(provider_name)
     if provider_spec is None:
         raise ValueError(f"Unknown provider: {provider_name}. Known: {list_providers()}")
 
     project_name = _detect_project_name(blueprint)
+    github_repo = _github_repo(blueprint)
     env_vars = _make_env_vars(blueprint)
 
-    # Fill placeholders
-    request = _fill_template(provider_spec["request"], project_name, env_vars)
-    cli = _fill_template(provider_spec["cli"], project_name, env_vars)
-    python_sdk = _fill_template(provider_spec["python_sdk"], project_name, env_vars)
-    health_check = _fill_template(provider_spec["health_check"], project_name, env_vars)
-    rollback = _fill_template(provider_spec["rollback"], project_name, env_vars)
+    template_values = (project_name, region, github_repo)
+    request = _fill_template(provider_spec["request"], *template_values)
+    cli = _fill_template(provider_spec["cli"], *template_values)
+    python_sdk = _fill_template(provider_spec["python_sdk"], *template_values)
+    health_check = _fill_template(provider_spec["health_check"], *template_values)
+    rollback = _fill_template(provider_spec["rollback"], *template_values)
 
-    # Inject env vars into request body for providers that support it
-    if "body" in request and "body_template" in provider_spec["request"]:
-        request["body"] = _render_env_in_body(request["body"], env_vars)
-        # Remove template reference, keep only filled body
-        request["body"] = _fill_template(request["body"], project_name, env_vars)
+    if "body_template" in request:
+        request["body"] = _render_env_in_body(request.pop("body_template"), env_vars)
 
-    spec_id = f"spec_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
-
+    now = datetime.now(timezone.utc)
     spec = {
         "deployment_executor_spec": {
-            "spec_id": spec_id,
+            "spec_id": f"spec_{now:%Y%m%d_%H%M%S}_{uuid4().hex}",
             "blueprint_ref": blueprint.get("blueprint_id"),
             "provider": provider_name,
             "provider_slug": provider_spec["slug"],
-            "region": blueprint.get("recommendation", {}).get("region"),
-            "architecture": blueprint.get("recommendation", {}).get("architecture"),
+            "region": region,
+            "architecture": recommendation["architecture"],
             "project_name": project_name,
             "deploy_method": provider_spec["deploy_method"],
             "auth": provider_spec["auth"],
@@ -178,7 +186,7 @@ def generate_spec(blueprint: dict, provider_override: str | None = None) -> dict
             "estimated_duration_seconds": provider_spec["estimated_duration_seconds"],
             "requires_user_confirmation": True,
             "executable_now": False,  # gate; flipped to True only by explicit user
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": now.isoformat(),
         }
     }
     return spec
@@ -189,7 +197,12 @@ def save_spec(spec: dict) -> dict:
     BLUEPRINTS_DIR.mkdir(parents=True, exist_ok=True)
     spec_id = spec["deployment_executor_spec"]["spec_id"]
     file_path = BLUEPRINTS_DIR / f"{spec_id}.json"
-    file_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
+    temp_path = BLUEPRINTS_DIR / f".{spec_id}.tmp"
+    try:
+        temp_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
+        temp_path.replace(file_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return {"save_status": "ok", "spec_id": spec_id, "path": str(file_path)}
 
 
@@ -201,24 +214,28 @@ def main() -> int:
     p.add_argument("--json", action="store_true", help="Output JSON only")
     args = p.parse_args()
 
-    bp_path = Path(args.blueprint)
-    if not bp_path.exists():
-        print(f"❌ Blueprint not found: {bp_path}", file=sys.stderr)
-        return 2
-
-    envelope = json.loads(bp_path.read_text(encoding="utf-8"))
-    blueprint = envelope.get("blueprint", envelope)
-
+    exit_code = 2
     try:
+        envelope = json.loads(Path(args.blueprint).read_text(encoding="utf-8"))
+        exit_code = 1
+        if not isinstance(envelope, dict):
+            raise ValueError("Blueprint JSON must contain an object")
+        blueprint = envelope.get("blueprint", envelope)
+        metadata = envelope.get("_envelope")
+        if isinstance(metadata, dict) and metadata.get("status") == "draft":
+            raise ValueError("Blueprint validation failed: _envelope.status is draft")
         spec = generate_spec(blueprint, args.provider)
-    except ValueError as e:
-        print(f"❌ {e}", file=sys.stderr)
-        return 1
-
-    if args.save:
-        result = save_spec(spec)
-        spec["_save_result"] = result
-        print(f"✅ Saved: {result['path']}", file=sys.stderr)
+        if args.save:
+            exit_code = 2
+            result = save_spec(spec)
+            spec["_save_result"] = result
+            print(f"✅ Saved: {result['path']}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": "DEPLOYMENT_SPEC_FAILED", "message": str(exc)}))
+        else:
+            print(f"❌ {exc}", file=sys.stderr)
+        return exit_code
 
     if args.json:
         print(json.dumps(spec, indent=2, ensure_ascii=False))
