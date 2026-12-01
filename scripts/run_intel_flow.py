@@ -753,11 +753,14 @@ Keep any deployment guidance advisory. Emit only JSON."""
 
 def call_llm(prompt: dict, use_mock: bool = True) -> dict:
     """
-    Call LLM. Default: mock. With --no-mock, prefer Fireworks and use Groq
-    as the fallback real provider.
+    Use the mock by default. In real Advisor mode, use Gemini when configured.
+    Other real requests try Fireworks, then Groq, then the mock.
     """
     if use_mock:
         return {**_mock_llm_response(prompt), "provider": "mock"}
+
+    if prompt.get("advisor") and os.environ.get("GEMINI_API_KEY", "").strip():
+        return _gemini_advisor_response(prompt)
 
     provider_errors = []
     if _fireworks_available():
@@ -780,6 +783,53 @@ def call_llm(prompt: dict, use_mock: bool = True) -> dict:
 
     _log("No real LLM provider succeeded: " + " | ".join(provider_errors))
     return {**_mock_llm_response(prompt), "provider": "mock"}
+
+
+class GeminiAdvisorError(RuntimeError):
+    """Gemini could not return a usable Advisor response."""
+
+
+def _gemini_advisor_response(prompt: dict) -> dict:
+    """Request the Advisor JSON response from Google's OpenAI-compatible API."""
+    from openai import APIError, OpenAI
+
+    client = OpenAI(
+        api_key=os.environ["GEMINI_API_KEY"].strip(),
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        max_retries=0,
+        timeout=45,
+    )
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": prompt["system_prompt"]},
+                {"role": "user", "content": prompt["user_prompt"]},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=4096,
+        )
+    except APIError as exc:
+        status = getattr(exc, "status_code", None)
+        detail = f"HTTP {status}" if status else type(exc).__name__
+        raise GeminiAdvisorError(f"Gemini request failed ({detail})") from exc
+    if not response.choices or not response.id or not response.model:
+        raise GeminiAdvisorError("Gemini returned incomplete response metadata")
+    try:
+        result = json.loads(response.choices[0].message.content or "")
+    except ValueError as exc:
+        raise GeminiAdvisorError("Gemini did not return valid Advisor JSON") from exc
+    required = {
+        "chat_response": str, "architecture_recommendation": dict,
+        "visualization_data": dict, "cost_estimation": dict,
+    }
+    if not isinstance(result, dict) or any(
+        not isinstance(result.get(key), expected) or not result[key]
+        for key, expected in required.items()
+    ):
+        raise GeminiAdvisorError("Gemini returned an incomplete Advisor recommendation")
+    return {**result, "provider": "gemini", "model": response.model, "llm_response_id": response.id}
 
 
 def _fireworks_available() -> bool:
@@ -1575,13 +1625,20 @@ def run_advisor(repos: str | None, local: str | None, budget: int, ccu: int,
             "This request is for Architecture Advisor only. Do not include or refer to a Blueprint in the user-facing explanation.\n"
             "If deployment is needed later, tell the user to switch to Direct Deployment in the DeployBuddy UI.\n"
         )
-        llm_response = call_llm(prompt, use_mock=use_mock)
+        try:
+            llm_response = call_llm(prompt, use_mock=use_mock)
+        except GeminiAdvisorError as exc:
+            return {
+                "ok": False, "mode": "advisor", "provider": "gemini",
+                "error": "GEMINI_ADVISOR_FAILED", "message": str(exc),
+            }
         chat_response = make_advisor_safe_chat_response(llm_response["chat_response"])
 
         return {
             "ok": True,
             "mode": "advisor",
             "provider": llm_response["provider"],
+            **{key: llm_response[key] for key in ("model", "llm_response_id") if key in llm_response},
             "advisor_summary": {
                 "detected_stack": repo_context.get("detected_stack", []),
                 "service_type": user_requirement["service_type"],

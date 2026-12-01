@@ -19,6 +19,8 @@ services:
     environment:
       DB_CONNECTION: postgresql://deploybuddy:${STAGING_POSTGRES_PASSWORD:?Set STAGING_POSTGRES_PASSWORD}@postgres:5432/deploybuddy?sslmode=disable
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
     ports: !override
       - "127.0.0.1:${STAGING_API_PORT:-16767}:6767"
 

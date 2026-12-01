@@ -39,7 +39,7 @@ class LLMProviderPriorityTests(TestCase):
     def setUpClass(cls):
         cls.orchestrator = load_orchestrator()
 
-    @mock.patch.dict(os.environ, {"FIREWORKS_API_KEY": "", "GROQ_API_KEY": "test", "GROQ_MODEL": "openai/gpt-oss-20b"})
+    @mock.patch.dict(os.environ, {"FIREWORKS_API_KEY": "", "GEMINI_API_KEY": "", "GROQ_API_KEY": "test", "GROQ_MODEL": "openai/gpt-oss-20b"})
     def test_advisor_accepts_groq_json_without_a_blueprint(self):
         reply = {
             "chat_response": "Use containers for this application.",
@@ -72,9 +72,40 @@ class LLMProviderPriorityTests(TestCase):
         self.assertEqual(args["response_format"], {"type": "json_object"})
         self.assertIn("exactly these four fields", args["messages"][0]["content"])
 
+    @mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-gemini", "GEMINI_MODEL": "gemini-3.1-flash-lite"})
+    def test_advisor_reports_metadata_from_gemini(self):
+        payload = {
+            "chat_response": "Deploy the Go API as a container.",
+            "architecture_recommendation": {"primary_provider": "Render"},
+            "visualization_data": {"nodes": [{"id": "app"}], "edges": []},
+            "cost_estimation": {"total_monthly_estimate": 7},
+        }
+        complete = mock.Mock(return_value=SimpleNamespace(
+            model="gemini-3.1-flash-lite", id="google-test-response",
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))],
+        ))
+        sdk = SimpleNamespace(APIError=RuntimeError, OpenAI=mock.Mock(return_value=SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=complete)),
+        )))
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(sys.modules, {"openai": sdk}):
+            (Path(root) / "go.mod").write_text(
+                "module example.test/app\n\nrequire github.com/gin-gonic/gin v1.10.0\n", encoding="utf-8"
+            )
+            result = self.orchestrator.run_advisor(
+                repos=None, local=root, budget=20, ccu=100,
+                region="ap-southeast", geography="Indonesia",
+                service_type="", provider="", project="", use_mock=False,
+            )
+
+        self.assertEqual(result["provider"], "gemini")
+        self.assertEqual(result["model"], "gemini-3.1-flash-lite")
+        self.assertEqual(result["llm_response_id"], "google-test-response")
+        self.assertIn("generativelanguage.googleapis.com", sdk.OpenAI.call_args.kwargs["base_url"])
+        self.assertEqual(complete.call_args.kwargs["response_format"], {"type": "json_object"})
+
     @mock.patch.dict(
         os.environ,
-        {"FIREWORKS_API_KEY": "fw-test", "GROQ_API_KEY": "groq-test"},
+        {"FIREWORKS_API_KEY": "fw-test", "GROQ_API_KEY": "groq-test", "GEMINI_API_KEY": "test-gemini"},
     )
     def test_fireworks_is_primary(self):
         expected = {"provider": "fireworks"}

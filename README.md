@@ -174,6 +174,21 @@ Fireworks first. If Fireworks is missing, rate-limited, or returns an error,
 it automatically tries Groq. The deterministic mock remains the final
 fallback for non-forced flows.
 
+### Gemini for Architecture Advisor
+
+Set `GEMINI_API_KEY` in your shell environment, then run:
+
+```bash
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
+  --mode advisor --repo https://github.com/deploybuddy-dev/deployer --no-mock --json
+```
+
+For Docker Compose staging, set the key in the private file passed to `--env-file`.
+Gemini is selected for real Advisor requests when the key is configured.
+`GEMINI_MODEL` defaults to `gemini-3.1-flash-lite`. Successful JSON responses
+include `provider`, `model`, and `llm_response_id` from the Gemini integration.
+Failed Gemini requests return `GEMINI_ADVISOR_FAILED`.
+
 ## Test status
 
 47 test scenarios verified: 8 P0 (critical), 9 P1 (important), 9 P2 (nice-to-have),
