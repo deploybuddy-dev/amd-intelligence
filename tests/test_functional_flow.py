@@ -103,6 +103,19 @@ class FunctionalFlowTests(unittest.TestCase):
                 self.assertIn("nonnegative", result["message"])
         self.assertFalse(self.store.exists())
 
+    def test_repository_url_credentials_do_not_reach_output_or_storage(self):
+        for runner in RUNNERS:
+            for url in (
+                "https://user:fixture-secret@github.com/example/app.git",
+                "https://github.com/example/app.git?token=fixture-secret",
+                "https://github.com/example/app.git#fixture-secret",
+            ):
+                with self.subTest(runner=runner, url=url):
+                    result, stderr = self.cli(runner, "--repo", url, expected=2)
+                    self.assertIn("clean repository URL", result["message"])
+                    self.assertNotIn("fixture-secret", json.dumps(result) + stderr)
+        self.assertFalse(self.store.exists())
+
     def test_generator_reads_legacy_formats_and_rejects_invalid_content(self):
         repo = self.fixture("legacy", {"next": "14"})
         result, _ = self.cli(RUNNERS[0], "--local", repo)

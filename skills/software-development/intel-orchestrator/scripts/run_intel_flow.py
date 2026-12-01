@@ -174,10 +174,16 @@ def acquire_source(repo_url: str | None, local_path: str | None):
     if not repo_url:
         raise ValueError("Either --repo URL or --local path must be provided")
 
+    parsed_url = urlsplit(repo_url)
+    if parsed_url.scheme in ("http", "https") and (
+        parsed_url.username is not None or parsed_url.query or parsed_url.fragment
+    ):
+        raise ValueError("Use a clean repository URL and configure authentication with Git or gh")
+
     with tempfile.TemporaryDirectory(prefix="deploybuddy-clone-") as work:
         target = Path(work) / "repo"
         cloned = False
-        if shutil.which("gh") and urlsplit(repo_url).hostname == "github.com":
+        if shutil.which("gh") and parsed_url.hostname == "github.com":
             _log(f"cloning via gh: {repo_url}")
             result = subprocess.run(
                 ["gh", "repo", "clone", repo_url, str(target), "--", "--depth", "1"],
