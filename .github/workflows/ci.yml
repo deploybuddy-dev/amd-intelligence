@@ -80,5 +80,7 @@ jobs:
             docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
               -f backend/compose.yaml -f staging/compose.yaml ps -a
             docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
+              -f backend/compose.yaml -f staging/compose.yaml logs --tail=30
+            docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
               -f backend/compose.yaml -f staging/compose.yaml down --volumes
           fi

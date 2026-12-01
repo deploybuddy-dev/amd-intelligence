@@ -30,3 +30,5 @@ services:
       NEXT_PUBLIC_DEPLOYBUDDY_BACKEND_URL: http://localhost:${STAGING_API_PORT:-16767}
     ports: !override
       - "127.0.0.1:${STAGING_WEB_PORT:-13000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ping').then(async r => { if (!r.ok || await r.text() !== 'pong') process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]
