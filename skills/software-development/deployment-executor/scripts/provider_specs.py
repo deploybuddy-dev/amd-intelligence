@@ -467,6 +467,190 @@ PROVIDER_SPECS = {
         },
         "estimated_duration_seconds": 240,
     },
+
+    "Netlify": {
+        "slug": "netlify",
+        "auth": {
+            "type": "bearer_token",
+            "env_var": "NETLIFY_TOKEN",
+            "how_to_get": "https://app.netlify.com/user/applications#personal-access-tokens",
+        },
+        "deploy_method": "rest_api",
+        "request": {
+            "method": "POST",
+            "url": "https://api.netlify.com/api/v1/sites",
+            "headers": {
+                "Authorization": "Bearer ${NETLIFY_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            "body_template": {
+                "name": "${PROJECT_NAME}",
+                "repo": {"provider": "github", "repo": "${GITHUB_REPO}"},
+            },
+        },
+        "cli": {
+            "command": "netlify deploy --prod --auth=${NETLIFY_TOKEN}",
+            "preflight": "netlify login",
+        },
+        "python_sdk": {
+            "pip_install": "netlify-py",
+            "code": "import netlify\nnetlify.deploy(site='${PROJECT_NAME}', token=os.environ['NETLIFY_TOKEN'])",
+        },
+        "preflight_checks": [
+            "netlify.toml or package.json present",
+            "NETLIFY_TOKEN env var set",
+            "ACCOUNT_ID env var set",
+        ],
+        "health_check": {
+            "method": "GET",
+            "url_pattern": "https://${PROJECT_NAME}.netlify.app",
+            "expected_status": 200,
+            "timeout_seconds": 15,
+        },
+        "rollback": {
+            "command": "netlify rollback",
+        },
+        "estimated_duration_seconds": 60,
+    },
+
+    "Neon": {
+        "slug": "neon",
+        "auth": {
+            "type": "bearer_token",
+            "env_var": "NEON_API_KEY",
+            "how_to_get": "https://console.neon.tech/app/settings/api-keys",
+        },
+        "deploy_method": "rest_api",
+        "request": {
+            "method": "POST",
+            "url": "https://console.neon.tech/api/v2/projects",
+            "headers": {
+                "Authorization": "Bearer ${NEON_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            "body_template": {
+                "project": {
+                    "name": "${PROJECT_NAME}",
+                    "region_id": "aws-ap-southeast-1",
+                    "pg_version": 16,
+                },
+            },
+        },
+        "cli": {
+            "command": "neonctl projects create --name ${PROJECT_NAME}",
+            "preflight": "neonctl auth",
+        },
+        "python_sdk": {
+            "pip_install": "neon-api",
+            "code": "import neon\nneon.create_project(name='${PROJECT_NAME}')",
+        },
+        "preflight_checks": [
+            "NEON_API_KEY env var set",
+        ],
+        "health_check": {
+            "method": "GET",
+            "url_pattern": "https://console.neon.tech/api/v2/projects/${PROJECT_ID}",
+            "expected_status": 200,
+            "timeout_seconds": 10,
+        },
+        "rollback": {
+            "command": "neonctl branches restore",
+        },
+        "estimated_duration_seconds": 30,
+    },
+
+    "Supabase": {
+        "slug": "supabase",
+        "auth": {
+            "type": "personal_access_token",
+            "env_var": "SUPABASE_ACCESS_TOKEN",
+            "how_to_get": "https://supabase.com/dashboard/account/tokens",
+        },
+        "deploy_method": "rest_api",
+        "request": {
+            "method": "POST",
+            "url": "https://api.supabase.com/v1/projects",
+            "headers": {
+                "Authorization": "Bearer ${SUPABASE_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            "body_template": {
+                "name": "${PROJECT_NAME}",
+                "organization_id": "${ORG_ID}",
+                "region": "us-east-1",
+                "db_pass": "${DB_PASSWORD}",
+            },
+        },
+        "cli": {
+            "command": "supabase projects create ${PROJECT_NAME}",
+        },
+        "python_sdk": {
+            "pip_install": "supabase",
+            "code": "from supabase import create_client\nsupabase = create_client('https://api.supabase.com', os.environ['SUPABASE_ACCESS_TOKEN'])",
+        },
+        "preflight_checks": [
+            "SUPABASE_ACCESS_TOKEN env var set",
+            "ORG_ID env var set",
+            "DB_PASSWORD env var set",
+        ],
+        "health_check": {
+            "method": "GET",
+            "url_pattern": "https://${PROJECT_NAME}.supabase.co/rest/v1/",
+            "expected_status": 200,
+            "timeout_seconds": 15,
+        },
+        "rollback": {
+            "command": "supabase projects delete (no native rollback)",
+        },
+        "estimated_duration_seconds": 60,
+    },
+
+    "Modal": {
+        "slug": "modal",
+        "auth": {
+            "type": "token_pair",
+            "env_var": "MODAL_TOKEN_ID + MODAL_TOKEN_SECRET",
+            "how_to_get": "https://modal.com/settings/tokens",
+        },
+        "deploy_method": "cli",
+        "request": {
+            "method": "POST",
+            "url": "https://api.modal.com/v1/deploy",
+            "headers": {
+                "Authorization": "Bearer ${MODAL_TOKEN_ID}:${MODAL_TOKEN_SECRET}",
+                "Content-Type": "application/json",
+            },
+            "body_template": {
+                "app_name": "${PROJECT_NAME}",
+                "entrypoint": "app.py",
+            },
+        },
+        "cli": {
+            "command": "modal deploy --name ${PROJECT_NAME} app.py",
+            "preflight": "modal token set --token-id ${MODAL_TOKEN_ID} --token-secret ${MODAL_TOKEN_SECRET}",
+            "postflight": "modal app list",
+        },
+        "python_sdk": {
+            "pip_install": "modal",
+            "code": "import modal\napp = modal.App('${PROJECT_NAME}')",
+        },
+        "preflight_checks": [
+            "MODAL_TOKEN_ID + MODAL_TOKEN_SECRET env vars set",
+            "Python repo with modal app",
+            "modal CLI installed in runner",
+        ],
+        "health_check": {
+            "method": "GET",
+            "url_pattern": "https://modal.com/apps/${PROJECT_NAME}",
+            "expected_status": 200,
+            "timeout_seconds": 15,
+        },
+        "rollback": {
+            "command": "modal app rollback ${PREVIOUS_DEPLOYMENT_ID}",
+        },
+        "estimated_duration_seconds": 120,
+    },
+
 }
 
 

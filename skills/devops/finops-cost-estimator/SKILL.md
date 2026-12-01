@@ -289,6 +289,10 @@ TOTAL: ~$33–$35/mo
 - [ ] If free tier is the recommendation, the source URL of the free
       tier is cited and the expiration (if any) is noted.
 
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
+
 ## Hand-off
 
 Pass the `cost_estimation` JSON object to the LLM Core as part of the

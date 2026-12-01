@@ -41,7 +41,7 @@ ready_for_demo: true
 2. WebSocket server → container
 3. ML inference → container (after long_running extension)
 4. Monorepo detection — **PARTIAL** (1-level scan, 2-level acknowledged as gap)
-5. Indonesian language in chat_response (7 keywords verified)
+5. English language in chat_response (runtime prompts and mock fallback verified)
 6. Error handling: bad repo URL → graceful exit
 7. Error handling: invalid Blueprint JSON → graceful exit
 8. --json output for CI integration

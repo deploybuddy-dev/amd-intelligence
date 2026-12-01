@@ -196,6 +196,12 @@ stack compatibility, then fill the schema:
    multiple times a year. Always cite "verify at provider pricing page"
    and link it.
 
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
+
+**Hand-off contract:** the LLM Core reads the `cloud-provider-matrix` reference table via the `knowledge_base_slice` ComposedContext field. Each `compatible_providers` entry has shape `{provider, stack_compatible, free_tier, monthly_price_low/expected/high, maintenance_effort, scalability}`. Hand-off is read-only; no exec.
+
 ## Verification Checklist
 
 - [ ] Matrix contains at least 5 providers (MVP requirement per

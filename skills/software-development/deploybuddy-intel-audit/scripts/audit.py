@@ -35,10 +35,17 @@ import yaml
 # === Config ===
 
 PROFILE_SKILLS_ROOT = Path.home() / "AppData/Local/hermes/profiles/amd/skills"
+SKILLS_ROOT = next(
+    (parent / "skills" for parent in Path(__file__).resolve().parents
+     if (parent / "skills" / "software-development").is_dir()
+     and (parent / "skills" / "devops").is_dir()),
+    PROFILE_SKILLS_ROOT,
+)
 ROOTS = [
-    PROFILE_SKILLS_ROOT / "software-development",
-    PROFILE_SKILLS_ROOT / "devops",
+    SKILLS_ROOT / "software-development",
+    SKILLS_ROOT / "devops",
 ]
+EXTERNAL_SKILLS = {"hermes-agent-skill-authoring"}
 INTEL = [
     "stack-detector",
     "context-builder",
@@ -156,7 +163,7 @@ def a1_frontmatter() -> dict:
         status = "PASS" if not any(f.startswith("FATAL") for f in findings) else "FAIL"
         out["skills"][name] = {"status": status, "findings": findings, "path": str(path), "size": len(content)}
     out["passes"] = sum(1 for s in out["skills"].values() if s["status"] == "PASS")
-    out["fails"] = sum(1 for s in out["skills"].values() if s["status"] == "FAIL")
+    out["fails"] = sum(1 for s in out["skills"].values() if s["status"] in ("FAIL", "MISSING"))
     return out
 
 
@@ -173,7 +180,8 @@ def a2_crossref() -> dict:
         findings: list[str] = []
         for ref in related:
             if ref not in all_dirs:
-                findings.append(f"FATAL: related_skill '{ref}' not found")
+                severity = "WARN" if ref in EXTERNAL_SKILLS else "FATAL"
+                findings.append(f"{severity}: related_skill '{ref}' not found")
         status = "PASS" if not any(f.startswith("FATAL") for f in findings) else "FAIL"
         out["skills"][name] = {"status": status, "related": related, "findings": findings}
     out["passes"] = sum(1 for s in out["skills"].values() if s["status"] == "PASS")

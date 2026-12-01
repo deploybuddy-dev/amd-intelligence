@@ -1,0 +1,94 @@
+name: Intel validation
+
+on:
+  pull_request:
+    branches: [main, dev, staging]
+  push:
+    branches: [main, dev, staging]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Install requirements
+        run: python -m pip install -r requirements.txt
+      - name: Run functional regressions
+        run: python -m unittest discover -s tests -v
+      - name: Audit the repo and packaged entry points
+        run: |
+          python scripts/audit.py
+          python skills/software-development/deploybuddy-intel-audit/scripts/audit.py
+
+  compose-staging:
+    name: Start staging Compose stack
+    if: github.event_name == 'pull_request' && (github.base_ref == 'dev' || github.base_ref == 'staging')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: deploybuddy-dev/backend
+          ref: 127afa179bb6f78e24d40d9501aeab31b1e005f1
+          path: backend
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: deploybuddy-dev/deploybuddy-web
+          ref: af50c9f3f31ac4b46a5ee82712f3629a5626df59
+          path: web
+          persist-credentials: false
+      - name: Start all four services
+        env:
+          STAGING_INTELLIGENCE_REF: ${{ github.head_ref }}
+          STAGING_INTELLIGENCE_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          umask 077
+          {
+            printf 'STAGING_INTELLIGENCE_REF=%s\n' "$STAGING_INTELLIGENCE_REF"
+            printf 'STAGING_INTELLIGENCE_COMMIT=%s\n' "$STAGING_INTELLIGENCE_COMMIT"
+            printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 32)"
+            printf 'AUTH_SECRET=%s\n' "$(openssl rand -hex 32)"
+            printf 'STAGING_POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)"
+          } > "${RUNNER_TEMP}/deploybuddy-staging.env"
+          sh staging/prepare-backend.sh backend
+          sh staging/prepare-web.sh web
+          docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
+            -f backend/compose.yaml -f staging/compose.yaml config --quiet
+          docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
+            -f backend/compose.yaml -f staging/compose.yaml up --build --detach --wait --wait-timeout 180
+      - name: Check web and backend health
+        run: |
+          test "$(curl --fail --silent --show-error http://127.0.0.1:13000/ping)" = pong
+          curl --fail --silent --show-error http://127.0.0.1:16767/health
+          python3 staging/smoke.py --env-file "${RUNNER_TEMP}/deploybuddy-staging.env"
+      - name: Stop staging fixture
+        if: always()
+        run: |
+          if test -f "${RUNNER_TEMP}/deploybuddy-staging.env"; then
+            docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
+              -f backend/compose.yaml -f staging/compose.yaml ps -a
+            docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
+              -f backend/compose.yaml -f staging/compose.yaml logs --tail=30
+            docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
+              -f backend/compose.yaml -f staging/compose.yaml down --volumes
+          fi

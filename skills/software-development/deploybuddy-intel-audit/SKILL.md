@@ -367,6 +367,10 @@ for name in INTEL:
 def test_clean_pass(): pass  # see scripts/audit.py for full
 ```
 
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
+
 ## Hand-off
 
 - **PASS** → DeployBuddy Intel mesh is demo-ready. Proceed to the

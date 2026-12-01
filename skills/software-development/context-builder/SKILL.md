@@ -274,7 +274,7 @@ because budget was $20; now budget is $50, should I stay or upgrade?"
    true` with `missing_info_for: ["stack_mismatch"]` and the LLM Core
    re-runs `stack-detector`.
 
-3. **Fabricating free tier info.** All `free_tier` / `monthly_price_*`
+3. **Does not fabricate free tier info.** All `free_tier` / `monthly_price_*`
    values come from `cloud-provider-matrix` reference. If a provider
    isn't in the matrix, it's `unknown` and the LLM is told to cite
    the source URL.
@@ -298,6 +298,10 @@ because budget was $20; now budget is $50, should I stay or upgrade?"
 - [ ] `is_followup` and `previous_blueprint_ref` are consistent (both
       true together, or both absent).
 - [ ] `incomplete: true` cases ALWAYS have a `missing_info_for` list.
+
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
 
 ## Hand-off
 

@@ -57,7 +57,7 @@ User Prompt
   → Prompt Composer (prompt-composer)
   → LLM (one request, single call per cycle)
   → Structured Response
-       → Chat Response (Bahasa Indonesia)
+       → Chat Response (English)
        → Architecture Recommendation
        → Visualization Data
        → Cost Estimation
@@ -82,6 +82,112 @@ User Prompt
 | Meta | End-to-end | `intel-orchestrator` | ✅ |
 | Meta | Audit | `deploybuddy-intel-audit` | ✅ |
 | Meta | Executor | `deployment-executor` | ✅ |
+
+## Intel → Deployer integration
+
+Intel produces a high-level Blueprint (decision-oriented). Deployer
+expects an executable schema (services[]/dependsOn/apiKeys). The bridge
+between them is `deployer-blueprint-shaper` (see
+`docs/INTEL_TO_DEPLOYER_HANDOFF.md` for the full contract).
+
+Quick command to push a Blueprint to Deployer:
+
+```bash
+python skills/software-development/deployer-blueprint-shaper/scripts/shape_and_deploy.py \
+  --blueprint ~/.deploybuddy/blueprints/bp_xxx.json \
+  --repo https://github.com/me/myapp \
+  --save --post
+```
+
+## Chat mode
+
+The orchestrator supports a chat mode that does NOT generate a Blueprint.
+Use this for general questions:
+
+```bash
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
+  --mode chat \
+  --prompt "apa itu Vercel?"
+```
+
+## Real LLM (Fireworks primary, Groq fallback)
+
+Intel uses a deterministic mock by default. To use a real LLM:
+
+```bash
+export FIREWORKS_API_KEY="fw_..."
+export FIREWORKS_MODEL="accounts/fireworks/models/deepseek-v3p1"
+export GROQ_API_KEY="gsk_..."
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
+  --mode auto \
+  --local /path/to/repo \
+  --no-mock
+```
+
+## Intel → Deployer integration
+
+Intel produces a high-level Blueprint (decision-oriented). Deployer
+expects an executable schema (services[]/dependsOn/apiKeys). The bridge
+between them is `deployer-blueprint-shaper` (see
+`docs/INTEL_TO_DEPLOYER_HANDOFF.md` for the full contract).
+
+Quick command to push a Blueprint to Deployer:
+
+```bash
+python skills/software-development/deployer-blueprint-shaper/scripts/shape_and_deploy.py \
+  --blueprint ~/.deploybuddy/blueprints/bp_xxx.json \
+  --repo https://github.com/me/myapp \
+  --save --post
+```
+
+## Chat mode
+
+The orchestrator supports a chat mode that does NOT generate a Blueprint.
+Use this for general questions:
+
+```bash
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
+  --mode chat \
+  --prompt "apa itu Vercel?"
+```
+
+Auto-detection (default): if the prompt contains deploy keywords
+("deploy", "jalankan", etc.), Intel runs the full Blueprint flow.
+Otherwise, it responds in chat mode.
+
+## Real LLM (Fireworks primary, Groq fallback)
+
+Intel uses a deterministic mock by default. To use a real LLM:
+
+```bash
+export FIREWORKS_API_KEY="fw_..."
+export FIREWORKS_MODEL="accounts/fireworks/models/deepseek-v3p1"
+export GROQ_API_KEY="gsk_..."
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
+  --mode auto \
+  --local /path/to/repo \
+  --no-mock
+```
+
+Fireworks and Groq both use OpenAI-compatible APIs. Intelligence calls
+Fireworks first. If Fireworks is missing, rate-limited, or returns an error,
+it automatically tries Groq. The deterministic mock remains the final
+fallback for non-forced flows.
+
+### Gemini for Architecture Advisor
+
+Set `GEMINI_API_KEY` in your shell environment, then run:
+
+```bash
+python skills/software-development/intel-orchestrator/scripts/run_intel_flow.py \
+  --mode advisor --repo https://github.com/deploybuddy-dev/deployer --no-mock --json
+```
+
+For Docker Compose staging, set the key in the private file passed to `--env-file`.
+Gemini is selected for real Advisor requests when the key is configured.
+`GEMINI_MODEL` defaults to `gemini-3.1-flash-lite`. Successful JSON responses
+include `provider`, `model`, and `llm_response_id` from the Gemini integration.
+Failed Gemini requests return `GEMINI_ADVISOR_FAILED`.
 
 ## Test status
 

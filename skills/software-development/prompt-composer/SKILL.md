@@ -92,8 +92,8 @@ object.
 # ROLE
 
 You read a `ComposedContext` (passed in the user message) and emit:
-- `chat_response`: a narrative explanation to the user in Bahasa
-  Indonesia, simple and practical (target persona: junior developer,
+- `chat_response`: a narrative explanation to the user in English,
+  simple and practical (target persona: junior developer,
   21 yo, building MVP / portfolio / hackathon project).
 - `architecture_recommendation`: ONE primary architecture pick with
   reasoning.
@@ -165,7 +165,7 @@ Your entire response MUST be a single JSON object with this shape:
 
 # STYLE
 
-- chat_response: Bahasa Indonesia, narrative, 3-5 paragraphs max. No
+- chat_response: English, narrative, 3-5 paragraphs max. No
   jargon without explanation. Reference the user's actual stack and
   budget from ComposedContext. Include 1-2 risk callouts.
 - architecture_recommendation.reasoning: 2-3 sentences referencing
@@ -231,7 +231,7 @@ Your entire response MUST be a single JSON object with this shape:
 # TASK
 
 Generate a Structured Response (JSON only, no markdown) that:
-1. Explains the recommendation in `chat_response` (Bahasa Indonesia,
+1. Explains the recommendation in `chat_response` (English,
    3-5 paragraphs).
 2. Picks ONE architecture + provider in `architecture_recommendation`.
 3. Provides nodes/edges for `visualization_data`.
@@ -315,10 +315,10 @@ to the user.
    (ComposedContext + delta + findings). Don't dump ComposedContext
    into the system prompt — it's a per-request input.
 
-6. **Using English for `chat_response` when user is Indonesian.** The
-   system prompt explicitly says "Bahasa Indonesia, narrative, 3-5
-   paragraphs". The LLM should respect the persona ("Raka", 21 yo
-   junior dev in Bandung).
+6. **Using Indonesian for `chat_response` when the user writes in Indonesian.**
+   The system prompt explicitly says "English, narrative, 3-5 paragraphs".
+   The LLM should keep the response language English while still respecting
+   the user's deployment context.
 
 7. **Skipping `visualization_data`.** Some LLM calls will forget to
    emit it because it's the only field that's not validated by
@@ -354,7 +354,11 @@ to the user.
 - [ ] If retry, validator findings are in user prompt.
 - [ ] Expected output shape lists all 5 fields.
 - [ ] `visualization_data` is explicitly required (not optional).
-- [ ] System prompt says Bahasa Indonesia for chat_response.
+- [ ] System prompt says English for chat_response.
+
+## Execution boundary
+
+This skill **does not execute** any deployment actions. It generates data (RepoContext, ComposedContext, Blueprint, executor spec, etc.) that the Deploy Agent or the user executes separately. If you need actual deployment, use the `deployer-blueprint-shaper` skill which POSTs to the Deployer's `/api/deployments` endpoint.
 
 ## Hand-off
 

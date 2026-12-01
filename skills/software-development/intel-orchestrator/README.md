@@ -41,7 +41,7 @@ python scripts/run_intel_flow.py \
 ```
 
 Output: a Blueprint saved to `~/.deploybuddy/blueprints/bp_*.json` +
-a narrative chat response in Bahasa Indonesia.
+a narrative chat response in English.
 
 ### Run the end-to-end flow on a public GitHub repo
 

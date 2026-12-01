@@ -167,7 +167,7 @@ indexed in `index.json`.
 
 ```
 Return to user:
-  - chat_response (narrative in Bahasa Indonesia)
+  - chat_response (narrative in English)
   - architecture_recommendation summary
   - cost_estimation (itemized)
   - blueprint_id (so user can re-load in follow-up)
@@ -233,8 +233,7 @@ Orchestrator:
 ```
 
 The user gets a complete deployment plan in **one turn**, in
-**Bahasa Indonesia**, with itemized cost and a Blueprint saved for
-follow-up.
+**English**, with itemized cost and a Blueprint saved for follow-up.
 
 ## Source-doc discovery protocol (read before declaring scope done)
 
@@ -261,8 +260,22 @@ Step 8: deployment-executor  → spec_*.json saved (executable spec)
          - cli.command                         (terminal command)
          - python_sdk.code                     (SDK snippet)
          - health_check, rollback, env_vars
-Step 9: return spec_id to user
+Step 9: deployer-blueprint-shaper → deploy_request_*.json saved
+                                  → POST DEPLOYER_URL/api/deployments
+Step 10: return Deployer response to user as chat_response (English)
 ```
+
+`executable_now: false` is a hard gate. The orchestrator sets it
+`false`; only the user's explicit "deploy now" message (or a
+Deploy Agent consuming the spec) flips it to `true`. The orchestrator
+itself never executes. Per agents.md §3 and SOUL.md §4e, Intel
+generates the executable spec; the Deploy Agent (or the user, with
+a secrets manager like Vault/KMS) injects the actual token and
+runs the call.
+
+The full cross-mesh bridge protocol (provider alignment, error
+cascades, file layout, deferred items) is documented in
+`references/intel-deployer-bridge.md`.
 
 `executable_now: false` is a hard gate. The orchestrator sets it
 `false`; only the user's explicit "deploy now" message (or a
@@ -333,6 +346,47 @@ runs the call.
     Validate in the persistence smoke test: two consecutive saves
     within one second must produce two distinct IDs.
 
+11. **Skipping smart defaults in `context-builder`.** If a user
+    provides only `--budget` and no other fields, the
+    `build_composed_context` function MUST apply smart defaults
+    (`target_ccu=100`, `target_region=ap-southeast`, `intake_method=smart_defaults`,
+    etc.). Without these defaults, the LLM context is sparse and
+    produces low-quality recommendations. A test that verifies
+    smart-defaults application is **P1**, not P2.
+
+12. **Treating "lanjut" / "next" / "continue" as a direction.** The
+    user often types "lanjut" without specifying which tier or which
+    direction to continue. Don't auto-advance through your own
+    planned tier list — **stop and ask for the next concrete goal**.
+    Maintain a current-tier counter and surface what comes next in a
+    numbered list (A, B, C, ...) for the user to pick from.
+
+13. **Using letter labels (A-G) without explanation.** When you
+    offer 7 options as "Opsi A: ..., Opsi B: ..., ...", the user
+    may not realize A-G are just labels for choices. Always preface
+    a list-of-options with a one-line sentence: "**7 opsi (A-G,
+    label only, bukan error):**" or similar. User was confused once
+    by the labels themselves, not the content.
+
+14. **Pushing to `main` without confirmation.** When the user says
+    "jangan push ke main, buat branch baru" or "biarkan main pakai
+    commit yang kemarin", **default to a new branch and surface
+    the choice before pushing**. The standard pattern is:
+    - Create a new branch at the current commit (e.g. `tier-N-staging`)
+    - Force-push `main` back to its prior state if you've already
+      moved it
+    - Push the new branch
+    - Surface the state of both branches for user verification
+    Then the user can open a PR if they want to merge.
+
+15. **Embedding home-dir paths in subprocess without env override.**
+    On Windows, child processes started by `subprocess.run` may not
+    inherit `HOME` (only `USERPROFILE`). If the child uses
+    `Path.home()`, it can fail with `RuntimeError: Could not
+    determine home directory`. Always pass
+    `env={**os.environ, "HOME": str(Path.home()), "USERPROFILE": str(Path.home())}`
+    when running Python subprocesses that need filesystem access.
+
 ## Verification Checklist
 
 - [ ] All 8 steps complete in correct order.
@@ -341,11 +395,16 @@ runs the call.
 - [ ] FAILED Blueprints saved as `draft`, PASS as `final`.
 - [ ] visualization_data is in the LLM response (even if not
       validated).
-- [ ] chat_response is in Bahasa Indonesia.
+- [ ] chat_response is in English.
 - [ ] `requires_user_confirmation_for_auto_deploy` is `true` unless
       user explicitly typed deploy-now.
 - [ ] The orchestrator does NOT call Deploy Agent — that is a
       separate handoff.
+- [ ] If user explicitly requested a non-main branch, the orchestrator
+      surfaces branch state before any push.
+- [ ] Smart defaults applied when user input is minimal (single
+      `--budget` only).
+- [ ] Intent routing: chat mode does not require `--repo` or `--local`.
 
 ## Hand-off
 
@@ -375,3 +434,59 @@ Splitting orchestrator from skills means:
 - **Debugging** is easier: the orchestrator logs which step failed,
   so you know whether stack-detector or blueprint-validator is the
   culprit.
+
+## Intent routing (chat vs deploy mode)
+
+The orchestrator's `--mode` flag controls whether the user's input
+triggers the full Blueprint flow or just a chat response:
+
+| Mode | Behavior | When to use |
+|---|---|---|
+| `auto` (default) | Classify user intent via `intent_classifier`. Deploy keywords → full flow. Chat keywords → chat mode. | General use |
+| `deploy` | Force full Blueprint flow (regardless of prompt content) | User explicitly says "deploy this" but prompt is ambiguous |
+| `chat` | Force chat-only response, no Blueprint generated. Bypass `--repo`/`--local` requirement. | General questions, exploration, no actual deploy intent |
+
+The `intent_classifier.py` script (in `scripts/`) implements:
+
+1. **Rule-based** — keyword match against `DEPLOY_KEYWORDS` (e.g.
+   "deploy", "jalankan", "generate blueprint", "rancang deployment")
+   and `CHAT_KEYWORDS` (e.g. "what is", "apa itu", "compare",
+   "bandingkan", "?"). 8/8 deploy prompts + 8/9 chat prompts
+   correctly classified in test.
+2. **LLM-based** (optional) — uses the configured real LLM with a one-shot
+   classification prompt if rule-based is uncertain. Used when
+   provider when the rule-based classifier returns
+   `"unknown"`.
+
+The chat-mode handler:
+- Uses a friendly mock response in English (no Blueprint).
+- If a real provider is available, calls Fireworks first and Groq second
+  with a chat-tuned system prompt
+  (different from the deploy-mode one — chat is conversational,
+  deploy is JSON-strict).
+- Surfaces a footer with the deploy command so the user knows how
+  to switch to deploy mode.
+
+## LLM backend priority
+
+The orchestrator uses this provider order:
+
+| Backend | When | How |
+|---|---|---|
+| **Fireworks** | `--no-mock` AND `FIREWORKS_API_KEY` in env | Primary OpenAI-compatible provider |
+| **Groq** | Fireworks is unavailable/fails AND `GROQ_API_KEY` is set | Fallback OpenAI-compatible provider |
+| **Mock** | Real mode is not requested, or no provider succeeds in a non-forced flow | Deterministic rule-based output |
+
+The real-LLM path:
+1. Adds `groq-llm-client/scripts/` to `sys.path` dynamically.
+2. Calls `fireworks_client.fireworks_chat_completion(...)` first.
+3. If Fireworks fails, calls `groq_client.groq_chat_completion(...)`.
+4. Parses response with `groq_client.parse_blueprint_response(raw)` —
+   handles markdown fences, prose, missing fields.
+5. Uses the mock only after both real providers fail in non-forced flows.
+
+The mock path:
+- Deterministic (same input → same output).
+- Stack-aware: long-running stacks → container, otherwise serverless.
+- No network calls (works offline, in CI, on a fresh machine).
+- Heuristic for provider pick based on stack + budget.

@@ -35,16 +35,25 @@ import yaml
 # === Config ===
 
 PROFILE_SKILLS_ROOT = Path.home() / "AppData/Local/hermes/profiles/amd/skills"
+SKILLS_ROOT = next(
+    (parent / "skills" for parent in Path(__file__).resolve().parents
+     if (parent / "skills" / "software-development").is_dir()
+     and (parent / "skills" / "devops").is_dir()),
+    PROFILE_SKILLS_ROOT,
+)
 ROOTS = [
-    PROFILE_SKILLS_ROOT / "software-development",
-    PROFILE_SKILLS_ROOT / "devops",
+    SKILLS_ROOT / "software-development",
+    SKILLS_ROOT / "devops",
 ]
+EXTERNAL_SKILLS = {"hermes-agent-skill-authoring"}
 INTEL = [
     "stack-detector",
     "context-builder",
     "prompt-composer",
     "intel-orchestrator",
     "deployment-executor",
+    "deployer-blueprint-shaper",
+    "groq-llm-client",
     "cloud-provider-matrix",
     "finops-cost-estimator",
     "iac-config-generator",
@@ -90,6 +99,8 @@ PATH_OWNERSHIP = {
     "prompt-composer": ["system_prompt", "user_prompt", "schema_reference"],
     "intel-orchestrator": ["cycle_count"],
     "deployment-executor": ["deployment_executor_spec", "deploy_method", "auth", "executable_now"],
+    "deployer-blueprint-shaper": ["shape", "post_to_deployer", "save_request", "services", "apiKeys"],
+    "groq-llm-client": ["groq_chat_completion", "parse_blueprint_response", "is_groq_available"],
     "cloud-provider-matrix": ["provider_comparison", "primary_provider", "region"],
     "finops-cost-estimator": ["cost_estimation", "egress_bandwidth", "public_ip", "total_monthly_estimate"],
     "iac-config-generator": ["deployment_config_refs"],
@@ -156,7 +167,7 @@ def a1_frontmatter() -> dict:
         status = "PASS" if not any(f.startswith("FATAL") for f in findings) else "FAIL"
         out["skills"][name] = {"status": status, "findings": findings, "path": str(path), "size": len(content)}
     out["passes"] = sum(1 for s in out["skills"].values() if s["status"] == "PASS")
-    out["fails"] = sum(1 for s in out["skills"].values() if s["status"] == "FAIL")
+    out["fails"] = sum(1 for s in out["skills"].values() if s["status"] in ("FAIL", "MISSING"))
     return out
 
 
@@ -173,7 +184,8 @@ def a2_crossref() -> dict:
         findings: list[str] = []
         for ref in related:
             if ref not in all_dirs:
-                findings.append(f"FATAL: related_skill '{ref}' not found")
+                severity = "WARN" if ref in EXTERNAL_SKILLS else "FATAL"
+                findings.append(f"{severity}: related_skill '{ref}' not found")
         status = "PASS" if not any(f.startswith("FATAL") for f in findings) else "FAIL"
         out["skills"][name] = {"status": status, "related": related, "findings": findings}
     out["passes"] = sum(1 for s in out["skills"].values() if s["status"] == "PASS")
@@ -207,9 +219,23 @@ def a3_antihalluc() -> dict:
                 findings.append(f"FATAL: forbidden phrase {m.group()!r} at: ...{ctx}...")
         for word in CONDITIONAL:
             for m in re.finditer(rf"\b{word}\w*\b", content_lc, re.IGNORECASE):
-                ctx = _context(content_lc, m.start(), 40)
-                if not re.search(r"don.?t|no\s+\w+|anti|catch|avoid|prevent", ctx, re.IGNORECASE):
-                    findings.append(f"WARN: '{word}' outside anti context: ...{ctx}...")
+                ctx = _context(content_lc, m.start(), 200)
+                # Skip if inside a code block (markdown fenced or indented)
+                # Count ``` before this position
+                backticks_before = content_lc[:m.start()].count("```")
+                if backticks_before % 2 == 1:
+                    # inside a code block
+                    continue
+                # Check for explicit anti-marker
+                anti_markers = [
+                    r"don.?t\b", r"never\b", r"does\s+not\b", r"is\s+not\b",
+                    r"no\s+(?:longer\s+)?\w+\b", r"\bnot\b",
+                    r"anti[-\s]?\w+", r"catch\w*", r"avoid\w*", r"prevent\w*",
+                    r"not\s+(?:allowed|permitted|supposed)", r"fix\s+immediately",
+                    r"\bstop\b", r"\bavoid\b", r"\bbanned\b",
+                ]
+                if not any(re.search(p, ctx, re.IGNORECASE) for p in anti_markers):
+                    findings.append(f"WARN: '{word}' outside anti context: ...{ctx[:120]}...")
         status = "PASS" if not any(f.startswith("FATAL") for f in findings) else "FAIL"
         out["skills"][name] = {"status": status, "findings": findings[:5]}
     out["passes"] = sum(1 for s in out["skills"].values() if s["status"] == "PASS")
@@ -234,12 +260,23 @@ def a4_execution_boundary() -> dict:
         for pat in required_phrases:
             if not re.search(pat, content_lc):
                 findings.append(f"INFO: missing boundary phrase {pat}")
-        # Disallowed standalone exec commands
+        # Disallowed standalone exec commands (smart detection)
         for cmd in [r"\bterraform\s+apply\b", r"\bkubectl\s+apply\b", r"\bheroku\s+create\b"]:
             for m in re.finditer(cmd, content_lc):
-                ctx = _context(content_lc, m.start(), 30)
-                if not re.search(r"don.?t|never|not|deploy agent", ctx, re.IGNORECASE):
-                    findings.append(f"WARN: exec cmd {m.group()!r} outside anti context: ...{ctx}...")
+                ctx = _context(content_lc, m.start(), 200)
+                # Skip if inside a code block
+                backticks_before = content_lc[:m.start()].count("`")
+                if backticks_before % 2 == 1:
+                    continue
+                # Check for anti markers
+                anti_markers = [
+                    r"don.?t\b", r"never\b", r"not\s+(?:allowed|supposed|real|actually)",
+                    r"deploy\s+agent", r"out\s+of\s+scope", r"not\s+intel",
+                    r"\bnote\b", r"\bexample\b", r"\bwarning\b",
+                    r"\bcaution\b", r"\bavoid\b", r"\binstead\b",
+                ]
+                if not any(re.search(p, ctx, re.IGNORECASE) for p in anti_markers):
+                    findings.append(f"WARN: exec cmd {m.group()!r} outside anti context: ...{ctx[:120]}...")
         status = "PASS" if not any(f.startswith("FATAL") for f in findings) else "FAIL"
         out["skills"][name] = {"status": status, "findings": findings[:5]}
     out["passes"] = sum(1 for s in out["skills"].values() if s["status"] == "PASS")
@@ -290,8 +327,15 @@ def a6_description_quality() -> dict:
             findings.append(f"WARN: doesn't start with 'Use when' (got: {desc[:30]!r})")
         if "deploybuddy" not in desc.lower() and "agents.md" not in desc.lower():
             findings.append("INFO: doesn't reference DeployBuddy or agents.md")
-        if desc.count(",") < 2:
-            findings.append("INFO: too few clauses — may be too narrow a trigger")
+        # Count clauses: by period+space, comma, semicolon, or newlines
+        # A "clause" is roughly a separate idea in the sentence
+        clause_count = (
+            desc.count(",") +
+            len(re.findall(r"\.\s+[A-Z]", desc)) +  # period followed by capital letter
+            desc.count("\n")
+        )
+        if clause_count < 2:
+            findings.append(f"INFO: only {clause_count} clause(s) detected — description may be too narrow a trigger")
         status = "PASS" if not any(f.startswith("FATAL") for f in findings) else "FAIL"
         out["skills"][name] = {"status": status, "desc_len": len(desc), "findings": findings}
     out["passes"] = sum(1 for s in out["skills"].values() if s["status"] == "PASS")

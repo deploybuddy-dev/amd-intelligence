@@ -15,9 +15,13 @@ __pycache__/
 Thumbs.db
 
 # DeployBuddy runtime (DO NOT COMMIT user data)
+.env
+.env.staging
 .deploybuddy/
 *.deploybuddy.log
 
 # Temp files
 *.tmp
 *.bak
+
+.env
