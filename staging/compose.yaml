@@ -12,8 +12,10 @@ services:
 
   backend:
     build:
+      dockerfile: Dockerfile.staging
       args:
         INTELLIGENCE_REF: ${STAGING_INTELLIGENCE_REF:-release/intel-integration}
+        INTELLIGENCE_COMMIT: ${STAGING_INTELLIGENCE_COMMIT:?Set STAGING_INTELLIGENCE_COMMIT}
     environment:
       DB_CONNECTION: postgresql://deploybuddy:${STAGING_POSTGRES_PASSWORD:?Set STAGING_POSTGRES_PASSWORD}@postgres:5432/deploybuddy?sslmode=disable
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}

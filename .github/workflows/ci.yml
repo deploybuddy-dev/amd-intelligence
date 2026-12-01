@@ -54,13 +54,17 @@ jobs:
       - name: Start all four services
         env:
           STAGING_INTELLIGENCE_REF: ${{ github.head_ref }}
+          STAGING_INTELLIGENCE_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
           umask 077
           {
+            printf 'STAGING_INTELLIGENCE_REF=%s\n' "$STAGING_INTELLIGENCE_REF"
+            printf 'STAGING_INTELLIGENCE_COMMIT=%s\n' "$STAGING_INTELLIGENCE_COMMIT"
             printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 32)"
             printf 'AUTH_SECRET=%s\n' "$(openssl rand -hex 32)"
             printf 'STAGING_POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)"
           } > "${RUNNER_TEMP}/deploybuddy-staging.env"
+          sh staging/prepare-backend.sh backend
           docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
             -f backend/compose.yaml -f staging/compose.yaml config --quiet
           docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
