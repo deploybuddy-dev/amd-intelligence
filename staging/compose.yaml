@@ -1,0 +1,30 @@
+name: deploybuddy-staging
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:?Set STAGING_POSTGRES_PASSWORD to an openssl rand -hex 32 value}
+
+  deployer:
+    build:
+      context: https://github.com/deploybuddy-dev/deployer.git#2f213df948a6e55705900ffc0f8ea4d2b05b43bb
+    ports: !reset []
+
+  backend:
+    build:
+      args:
+        INTELLIGENCE_REF: ${STAGING_INTELLIGENCE_REF:-release/intel-integration}
+    environment:
+      DB_CONNECTION: postgresql://deploybuddy:${STAGING_POSTGRES_PASSWORD:?Set STAGING_POSTGRES_PASSWORD}@postgres:5432/deploybuddy?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+    ports: !override
+      - "127.0.0.1:${STAGING_API_PORT:-16767}:6767"
+
+  web:
+    build:
+      context: https://github.com/deploybuddy-dev/deploybuddy-web.git#af50c9f3f31ac4b46a5ee82712f3629a5626df59
+    environment:
+      AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
+      NEXT_PUBLIC_DEPLOYBUDDY_BACKEND_URL: http://localhost:${STAGING_API_PORT:-16767}
+    ports: !override
+      - "127.0.0.1:${STAGING_WEB_PORT:-13000}:3000"
