@@ -100,6 +100,7 @@ def groq_chat_completion(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     timeout: Optional[int] = None,
+    json_mode: bool = False,
 ) -> str:
     """
     Call Groq chat completion API and return the raw response content.
@@ -142,6 +143,7 @@ def groq_chat_completion(
 
     use_model = model or config["model"]
 
+    response_options = {"response_format": {"type": "json_object"}} if json_mode else {}
     try:
         response = client.chat.completions.create(
             model=use_model,
@@ -151,6 +153,7 @@ def groq_chat_completion(
             ],
             temperature=temperature,
             max_tokens=max_tokens,
+            **response_options,
         )
     except Exception as e:
         # Map openai SDK exceptions to our types
@@ -175,7 +178,7 @@ def groq_chat_completion(
     return response.choices[0].message.content
 
 
-def parse_blueprint_response(raw_content: str) -> dict:
+def parse_blueprint_response(raw_content: str, *, require_blueprint: bool = True) -> dict:
     """
     Parse raw LLM response text into a Structured Response object.
 
@@ -224,7 +227,7 @@ def parse_blueprint_response(raw_content: str) -> dict:
         try:
             parsed = json.loads(candidate)
             if isinstance(parsed, dict):
-                return _validate_parsed(parsed, raw_content)
+                return _validate_parsed(parsed, raw_content, require_blueprint)
         except json.JSONDecodeError as e:
             last_err = e
             continue
@@ -235,15 +238,16 @@ def parse_blueprint_response(raw_content: str) -> dict:
     )
 
 
-def _validate_parsed(parsed: dict, raw_content: str) -> dict:
-    """Check that parsed JSON has all 5 required fields."""
+def _validate_parsed(parsed: dict, raw_content: str, require_blueprint: bool) -> dict:
+    """Require the shared recommendation fields and the Blueprint in deploy mode."""
     required = [
         "chat_response",
         "architecture_recommendation",
         "visualization_data",
         "cost_estimation",
-        "deploybuddy_blueprint",
     ]
+    if require_blueprint:
+        required.append("deploybuddy_blueprint")
     missing = [f for f in required if f not in parsed]
     if missing:
         raise LLMResponseParseError(

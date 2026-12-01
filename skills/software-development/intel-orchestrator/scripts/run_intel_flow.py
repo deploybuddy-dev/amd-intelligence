@@ -666,7 +666,7 @@ def build_composed_context(repo_context: dict, user_requirement: dict, previous:
 
 # === Step 3: prompt-composer ===
 
-def compose_prompt(composed: dict) -> dict:
+def compose_prompt(composed: dict, *, advisor: bool = False) -> dict:
     """Build the final LLM prompt per prompt-composer skill spec."""
     cc = composed["composed_context"]
     ur = cc["user_requirement"]
@@ -729,12 +729,23 @@ Emit a Structured Response JSON only. Pick ONE architecture + provider.
 Use English for chat_response. Explain the budget, geography, risks, and deployment next steps.
 """
 
+    if advisor:
+        system_prompt = """You are DeployBuddy Intelligence, an architecture advisor.
+Reply with one JSON object containing exactly these four fields:
+- chat_response: English explanation including the detected stack, budget, risks and next steps.
+- architecture_recommendation: object with architecture, primary_provider, region and reasoning.
+- visualization_data: object with nodes and edges arrays.
+- cost_estimation: object with numeric compute, storage, egress_bandwidth, public_ip
+  and total_monthly_estimate. Include database when applicable and make the components add up.
+Recommend one approach using only the detected stack. Use the requested geography and budget.
+Keep any deployment guidance advisory. Emit only JSON."""
     return {
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
         "composed_context": cc,
         "schema_reference": "agents.md §4",
-        "expected_output_shape": "5-field Structured Response",
+        "expected_output_shape": "4-field Advisor response" if advisor else "5-field Structured Response",
+        "advisor": advisor,
     }
 
 
@@ -746,12 +757,12 @@ def call_llm(prompt: dict, use_mock: bool = True) -> dict:
     as the fallback real provider.
     """
     if use_mock:
-        return _mock_llm_response(prompt)
+        return {**_mock_llm_response(prompt), "provider": "mock"}
 
     provider_errors = []
     if _fireworks_available():
         try:
-            return _fireworks_llm_response(prompt)
+            return {**_fireworks_llm_response(prompt), "provider": "fireworks"}
         except Exception as error:
             provider_errors.append(f"Fireworks: {type(error).__name__}: {error}")
             _log(f"Fireworks LLM call failed ({type(error).__name__}: {error}); trying Groq")
@@ -760,7 +771,7 @@ def call_llm(prompt: dict, use_mock: bool = True) -> dict:
 
     if _groq_available():
         try:
-            return _groq_llm_response(prompt)
+            return {**_groq_llm_response(prompt), "provider": "groq"}
         except Exception as error:
             provider_errors.append(f"Groq: {type(error).__name__}: {error}")
             _log(f"Groq LLM call failed ({type(error).__name__}: {error}); falling back to mock")
@@ -768,7 +779,7 @@ def call_llm(prompt: dict, use_mock: bool = True) -> dict:
         provider_errors.append("Groq: GROQ_API_KEY not set")
 
     _log("No real LLM provider succeeded: " + " | ".join(provider_errors))
-    return _mock_llm_response(prompt)
+    return {**_mock_llm_response(prompt), "provider": "mock"}
 
 
 def _fireworks_available() -> bool:
@@ -811,8 +822,11 @@ def _groq_llm_response(prompt: dict) -> dict:
         raw = groq_client.groq_chat_completion(
             system_prompt=prompt["system_prompt"],
             user_prompt=prompt["user_prompt"],
+            json_mode=prompt.get("advisor", False),
         )
-        structured = groq_client.parse_blueprint_response(raw)
+        structured = groq_client.parse_blueprint_response(
+            raw, require_blueprint=not prompt.get("advisor", False),
+        )
         _log(f"Groq LLM response: {list(structured.keys())}")
         return structured
     finally:
@@ -835,7 +849,9 @@ def _fireworks_llm_response(prompt: dict) -> dict:
             system_prompt=prompt["system_prompt"],
             user_prompt=prompt["user_prompt"],
         )
-        structured = groq_client.parse_blueprint_response(raw)
+        structured = groq_client.parse_blueprint_response(
+            raw, require_blueprint=not prompt.get("advisor", False),
+        )
         _log(f"Fireworks LLM response: {list(structured.keys())}")
         return structured
     finally:
@@ -1553,11 +1569,7 @@ def run_advisor(repos: str | None, local: str | None, budget: int, ccu: int,
         }
 
         composed = build_composed_context(repo_context, user_requirement, previous=None)
-        prompt = compose_prompt(composed)
-        prompt["system_prompt"] += (
-            "\n\nADVISOR MODE: Do not mention, create, return, save, or ask the user to review a DeployBuddy Blueprint. "
-            "Provide architecture advice, a clear recommendation, cost/risk explanation, and visualization data only."
-        )
+        prompt = compose_prompt(composed, advisor=True)
         prompt["user_prompt"] += (
             "\n\n# ADVISOR MODE\n"
             "This request is for Architecture Advisor only. Do not include or refer to a Blueprint in the user-facing explanation.\n"
@@ -1569,6 +1581,7 @@ def run_advisor(repos: str | None, local: str | None, budget: int, ccu: int,
         return {
             "ok": True,
             "mode": "advisor",
+            "provider": llm_response["provider"],
             "advisor_summary": {
                 "detected_stack": repo_context.get("detected_stack", []),
                 "service_type": user_requirement["service_type"],

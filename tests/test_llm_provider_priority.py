@@ -1,8 +1,10 @@
 """Offline tests for Fireworks-primary and Groq-fallback routing."""
 
 import importlib.util
+import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, mock
@@ -36,6 +38,39 @@ class LLMProviderPriorityTests(TestCase):
     @classmethod
     def setUpClass(cls):
         cls.orchestrator = load_orchestrator()
+
+    @mock.patch.dict(os.environ, {"FIREWORKS_API_KEY": "", "GROQ_API_KEY": "test", "GROQ_MODEL": "openai/gpt-oss-20b"})
+    def test_advisor_accepts_groq_json_without_a_blueprint(self):
+        reply = {
+            "chat_response": "Use containers for this application.",
+            "architecture_recommendation": {"architecture": "container"},
+            "visualization_data": {"nodes": [], "edges": []},
+            "cost_estimation": {"total_monthly_estimate": 5},
+        }
+        complete = mock.Mock(return_value=SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content=json.dumps(reply))),
+        ]))
+        openai = SimpleNamespace(OpenAI=mock.Mock(return_value=SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=complete)),
+        )))
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(sys.modules, {"openai": openai}):
+            (Path(root) / "package.json").write_text(
+                '{"dependencies":{"next":"14"}}', encoding="utf-8"
+            )
+            result = self.orchestrator.run_advisor(
+                repos=None, local=root, budget=20, ccu=100,
+                region="ap-southeast", geography="Indonesia",
+                service_type="", provider="", project="", use_mock=False,
+            )
+
+        self.assertEqual(result["provider"], "groq")
+        self.assertEqual(result["advisor_summary"]["detected_stack"], ["nextjs"])
+        self.assertEqual(result["chat_response"], reply["chat_response"])
+        self.assertNotIn("deploybuddy_blueprint", result)
+        args = complete.call_args.kwargs
+        self.assertEqual(args["model"], "openai/gpt-oss-20b")
+        self.assertEqual(args["response_format"], {"type": "json_object"})
+        self.assertIn("exactly these four fields", args["messages"][0]["content"])
 
     @mock.patch.dict(
         os.environ,
