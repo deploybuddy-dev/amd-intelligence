@@ -666,7 +666,7 @@ def build_composed_context(repo_context: dict, user_requirement: dict, previous:
 
 # === Step 3: prompt-composer ===
 
-def compose_prompt(composed: dict) -> dict:
+def compose_prompt(composed: dict, *, advisor: bool = False) -> dict:
     """Build the final LLM prompt per prompt-composer skill spec."""
     cc = composed["composed_context"]
     ur = cc["user_requirement"]
@@ -729,12 +729,23 @@ Emit a Structured Response JSON only. Pick ONE architecture + provider.
 Use English for chat_response. Explain the budget, geography, risks, and deployment next steps.
 """
 
+    if advisor:
+        system_prompt = """You are DeployBuddy Intelligence, an architecture advisor.
+Reply with one JSON object containing exactly these four fields:
+- chat_response: English explanation including the detected stack, budget, risks and next steps.
+- architecture_recommendation: object with architecture, primary_provider, region and reasoning.
+- visualization_data: object with nodes and edges arrays.
+- cost_estimation: object with numeric compute, storage, egress_bandwidth, public_ip
+  and total_monthly_estimate. Include database when applicable and make the components add up.
+Recommend one approach using only the detected stack. Use the requested geography and budget.
+Keep any deployment guidance advisory. Emit only JSON."""
     return {
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
         "composed_context": cc,
         "schema_reference": "agents.md §4",
-        "expected_output_shape": "5-field Structured Response",
+        "expected_output_shape": "4-field Advisor response" if advisor else "5-field Structured Response",
+        "advisor": advisor,
     }
 
 
@@ -742,16 +753,19 @@ Use English for chat_response. Explain the budget, geography, risks, and deploym
 
 def call_llm(prompt: dict, use_mock: bool = True) -> dict:
     """
-    Call LLM. Default: mock. With --no-mock, prefer Fireworks and use Groq
-    as the fallback real provider.
+    Use the mock by default. In real Advisor mode, use Gemini when configured.
+    Other real requests try Fireworks, then Groq, then the mock.
     """
     if use_mock:
-        return _mock_llm_response(prompt)
+        return {**_mock_llm_response(prompt), "provider": "mock"}
+
+    if prompt.get("advisor") and os.environ.get("GEMINI_API_KEY", "").strip():
+        return _gemini_advisor_response(prompt)
 
     provider_errors = []
     if _fireworks_available():
         try:
-            return _fireworks_llm_response(prompt)
+            return {**_fireworks_llm_response(prompt), "provider": "fireworks"}
         except Exception as error:
             provider_errors.append(f"Fireworks: {type(error).__name__}: {error}")
             _log(f"Fireworks LLM call failed ({type(error).__name__}: {error}); trying Groq")
@@ -760,7 +774,7 @@ def call_llm(prompt: dict, use_mock: bool = True) -> dict:
 
     if _groq_available():
         try:
-            return _groq_llm_response(prompt)
+            return {**_groq_llm_response(prompt), "provider": "groq"}
         except Exception as error:
             provider_errors.append(f"Groq: {type(error).__name__}: {error}")
             _log(f"Groq LLM call failed ({type(error).__name__}: {error}); falling back to mock")
@@ -768,7 +782,54 @@ def call_llm(prompt: dict, use_mock: bool = True) -> dict:
         provider_errors.append("Groq: GROQ_API_KEY not set")
 
     _log("No real LLM provider succeeded: " + " | ".join(provider_errors))
-    return _mock_llm_response(prompt)
+    return {**_mock_llm_response(prompt), "provider": "mock"}
+
+
+class GeminiAdvisorError(RuntimeError):
+    """Gemini could not return a usable Advisor response."""
+
+
+def _gemini_advisor_response(prompt: dict) -> dict:
+    """Request the Advisor JSON response from Google's OpenAI-compatible API."""
+    from openai import APIError, OpenAI
+
+    client = OpenAI(
+        api_key=os.environ["GEMINI_API_KEY"].strip(),
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        max_retries=0,
+        timeout=45,
+    )
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": prompt["system_prompt"]},
+                {"role": "user", "content": prompt["user_prompt"]},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=4096,
+        )
+    except APIError as exc:
+        status = getattr(exc, "status_code", None)
+        detail = f"HTTP {status}" if status else type(exc).__name__
+        raise GeminiAdvisorError(f"Gemini request failed ({detail})") from exc
+    if not response.choices or not response.id or not response.model:
+        raise GeminiAdvisorError("Gemini returned incomplete response metadata")
+    try:
+        result = json.loads(response.choices[0].message.content or "")
+    except ValueError as exc:
+        raise GeminiAdvisorError("Gemini did not return valid Advisor JSON") from exc
+    required = {
+        "chat_response": str, "architecture_recommendation": dict,
+        "visualization_data": dict, "cost_estimation": dict,
+    }
+    if not isinstance(result, dict) or any(
+        not isinstance(result.get(key), expected) or not result[key]
+        for key, expected in required.items()
+    ):
+        raise GeminiAdvisorError("Gemini returned an incomplete Advisor recommendation")
+    return {**result, "provider": "gemini", "model": response.model, "llm_response_id": response.id}
 
 
 def _fireworks_available() -> bool:
@@ -811,8 +872,11 @@ def _groq_llm_response(prompt: dict) -> dict:
         raw = groq_client.groq_chat_completion(
             system_prompt=prompt["system_prompt"],
             user_prompt=prompt["user_prompt"],
+            json_mode=prompt.get("advisor", False),
         )
-        structured = groq_client.parse_blueprint_response(raw)
+        structured = groq_client.parse_blueprint_response(
+            raw, require_blueprint=not prompt.get("advisor", False),
+        )
         _log(f"Groq LLM response: {list(structured.keys())}")
         return structured
     finally:
@@ -835,7 +899,9 @@ def _fireworks_llm_response(prompt: dict) -> dict:
             system_prompt=prompt["system_prompt"],
             user_prompt=prompt["user_prompt"],
         )
-        structured = groq_client.parse_blueprint_response(raw)
+        structured = groq_client.parse_blueprint_response(
+            raw, require_blueprint=not prompt.get("advisor", False),
+        )
         _log(f"Fireworks LLM response: {list(structured.keys())}")
         return structured
     finally:
@@ -1553,22 +1619,26 @@ def run_advisor(repos: str | None, local: str | None, budget: int, ccu: int,
         }
 
         composed = build_composed_context(repo_context, user_requirement, previous=None)
-        prompt = compose_prompt(composed)
-        prompt["system_prompt"] += (
-            "\n\nADVISOR MODE: Do not mention, create, return, save, or ask the user to review a DeployBuddy Blueprint. "
-            "Provide architecture advice, a clear recommendation, cost/risk explanation, and visualization data only."
-        )
+        prompt = compose_prompt(composed, advisor=True)
         prompt["user_prompt"] += (
             "\n\n# ADVISOR MODE\n"
             "This request is for Architecture Advisor only. Do not include or refer to a Blueprint in the user-facing explanation.\n"
             "If deployment is needed later, tell the user to switch to Direct Deployment in the DeployBuddy UI.\n"
         )
-        llm_response = call_llm(prompt, use_mock=use_mock)
+        try:
+            llm_response = call_llm(prompt, use_mock=use_mock)
+        except GeminiAdvisorError as exc:
+            return {
+                "ok": False, "mode": "advisor", "provider": "gemini",
+                "error": "GEMINI_ADVISOR_FAILED", "message": str(exc),
+            }
         chat_response = make_advisor_safe_chat_response(llm_response["chat_response"])
 
         return {
             "ok": True,
             "mode": "advisor",
+            "provider": llm_response["provider"],
+            **{key: llm_response[key] for key in ("model", "llm_response_id") if key in llm_response},
             "advisor_summary": {
                 "detected_stack": repo_context.get("detected_stack", []),
                 "service_type": user_requirement["service_type"],
