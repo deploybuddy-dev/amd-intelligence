@@ -35,6 +35,7 @@ based on the detected stack. Useful for:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -43,15 +44,20 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+from uuid import uuid4
+
+from blueprint_validation import LONG_RUNNING, validate_blueprint
 
 
 # === Paths & constants ===
 
 PROFILE_SKILLS = Path.home() / "AppData/Local/hermes/profiles/amd/skills"
-DEPLOYBUDDY_HOME = Path.home() / ".deploybuddy"
+DEPLOYBUDDY_HOME = Path(os.environ.get("DEPLOYBUDDY_HOME") or Path.home() / ".deploybuddy")
 BLUEPRINTS_DIR = DEPLOYBUDDY_HOME / "blueprints"
 LOG_FILE = DEPLOYBUDDY_HOME / "logs" / "deploybuddy.log"
 
@@ -63,7 +69,7 @@ MAX_CYCLES = 2  # 1 original + 1 retry
 def _log(msg: str) -> None:
     ts = datetime.now(timezone.utc).isoformat()
     line = f"[{ts}] {msg}"
-    print(line)
+    print(line, file=sys.stderr)
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with LOG_FILE.open("a", encoding="utf-8") as f:
@@ -167,8 +173,8 @@ class SourceAcquisitionError(RuntimeError):
 def _safe_git_error(stderr: str) -> str:
     """Keep useful Git diagnostics without leaking credentials from URLs."""
     cleaned = re.sub(
-        r"https://[^/@\s]+@github\.com/",
-        "https://github.com/",
+        r"(https?://)[^/@\s]+@",
+        r"\1",
         (stderr or "").strip(),
         flags=re.IGNORECASE,
     )
@@ -213,10 +219,10 @@ def _clone_with_git(repo_url: str, target: Path) -> None:
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"
     attempts = [
-        ["git", "clone", "--depth", "1", repo_url, str(target)],
+        ["git", "clone", "--depth", "1", "--", repo_url, str(target)],
         [
             "git", "-c", "http.version=HTTP/1.1", "clone",
-            "--depth", "1", "--filter=blob:none", repo_url, str(target),
+            "--depth", "1", "--filter=blob:none", "--", repo_url, str(target),
         ],
     ]
     errors = []
@@ -238,44 +244,57 @@ def _clone_with_git(repo_url: str, target: Path) -> None:
             return
         errors.append(f"attempt {index + 1}: {_safe_git_error(result.stderr)}")
 
-    failure = _classify_clone_failure(repo_url, " | ".join(errors))
-    shutil.rmtree(target.parent, ignore_errors=True)
-    raise failure
+    raise _classify_clone_failure(repo_url, " | ".join(errors))
 
 
-def acquire_source(repo_url: str | None, local_path: str | None) -> tuple[Path, bool]:
-    """Returns (repo_root, is_temp). Caller cleans up if is_temp."""
+def _check_repo_url(repo_url: str):
+    parsed_url = urlsplit(repo_url)
+    if parsed_url.scheme in ("http", "https") and (
+        parsed_url.username is not None or parsed_url.query or parsed_url.fragment
+    ):
+        raise ValueError("Use a clean repository URL and configure authentication with Git or gh")
+    return parsed_url
+
+
+@contextmanager
+def acquire_source(repo_url: str | None, local_path: str | None):
+    """Yield the repo root and clean up clones on every exit path."""
     if local_path:
-        return Path(local_path).resolve(), False
+        path = Path(local_path).resolve()
+        if not path.is_dir():
+            raise ValueError(f"Local repository directory not found: {path}")
+        yield path
+        return
 
     if not repo_url:
         raise ValueError("Either --repo URL or --local path must be provided")
+    parsed_url = _check_repo_url(repo_url)
 
-    work = Path(tempfile.mkdtemp(prefix="deploybuddy-clone-"))
-    target = work / "repo"
-
-    # Try gh first, fall back to git
-    if shutil.which("gh") and "github.com" in repo_url:
-        _log(f"cloning via gh: {repo_url}")
-        result = subprocess.run(
-            ["gh", "repo", "clone", repo_url, str(target), "--", "--depth", "1"],
-            capture_output=True, text=True, timeout=60,
-        )
-        if result.returncode != 0:
-            _log(f"gh clone failed: {result.stderr.strip()}; falling back to git")
+    with tempfile.TemporaryDirectory(prefix="deploybuddy-clone-") as work:
+        target = Path(work) / "repo"
+        cloned = False
+        if shutil.which("gh") and parsed_url.hostname == "github.com":
+            _log(f"cloning via gh: {repo_url}")
+            result = subprocess.run(
+                ["gh", "repo", "clone", repo_url, str(target), "--", "--depth", "1"],
+                capture_output=True, text=True, timeout=60,
+            )
+            cloned = result.returncode == 0
+            if not cloned:
+                _log("gh clone failed; falling back to git")
+                target = Path(work) / "git-repo"
+        if not cloned:
+            if not shutil.which("git"):
+                raise RuntimeError("git is required to clone the repository")
+            _log(f"cloning via git: {repo_url}")
             _clone_with_git(repo_url, target)
-    elif shutil.which("git"):
-        _log(f"cloning via git: {repo_url}")
-        _clone_with_git(repo_url, target)
-    else:
-        raise RuntimeError("Neither gh nor git is available in PATH")
 
-    # Some tarballs nest the repo one level deep; find first dir with a manifest
-    if not any((target / m).exists() for m in MANIFESTS) and target.is_dir():
-        for child in target.iterdir():
-            if child.is_dir() and any((child / m).exists() for m in MANIFESTS):
-                return child.resolve(), True
-    return target.resolve(), True
+        if not any((target / manifest).exists() for manifest in MANIFESTS):
+            for child in sorted(target.iterdir()):
+                if child.is_dir() and any((child / manifest).exists() for manifest in MANIFESTS):
+                    yield child
+                    return
+        yield target
 
 
 def detect_stack(repo_root: Path) -> dict:
@@ -451,12 +470,15 @@ def detect_stack(repo_root: Path) -> dict:
         layers.append("worker")
 
     # Confidence
-    if not manifests_found:
+    missing_info_for = []
+    if not detected_stack:
         confidence = "low"
         incomplete = True
+        missing_info_for = ["framework"]
     elif not databases and any(fw in detected_stack for fw in ["django", "rails", "laravel", "nestjs"]):
         confidence = "medium"
         incomplete = True
+        missing_info_for = ["database"]
     else:
         confidence = "high"
         incomplete = False
@@ -479,7 +501,7 @@ def detect_stack(repo_root: Path) -> dict:
         },
         "detection_confidence": confidence,
         "incomplete": incomplete,
-        "missing_info_for": ["database"] if incomplete else [],
+        "missing_info_for": missing_info_for,
     }
 
 
@@ -608,10 +630,16 @@ def build_composed_context(repo_context: dict, user_requirement: dict, previous:
     if is_followup and previous.get("user_requirement"):
         delta = {
             "user_requirement": {
-                k: {"from": previous["user_requirement"].get(k), "to": user_requirement.get(k)}
-                for k in user_requirement if previous["user_requirement"].get(k) != user_requirement.get(k)
+                key: {"from": previous["user_requirement"][key], "to": value}
+                for key, value in user_requirement.items()
+                if key in previous["user_requirement"] and previous["user_requirement"][key] != value
             },
-            "repo_context": {"unchanged": True},
+            "repo_context": {
+                "unchanged": all(
+                    previous["repo_context"].get(key) == repo_context[key]
+                    for key in ("detected_stack", "layers", "architecture_pattern")
+                ),
+            },
         }
 
     return {
@@ -649,9 +677,9 @@ def compose_prompt(composed: dict) -> dict:
     system_prompt = """You are DeployBuddy Intelligence — an AI deployment assistant for developers.
 You produce ONE recommendation per request. You do NOT execute deployments.
 You emit a Structured Response as a single JSON object with these 5 fields:
-- chat_response (natural architecture advisory explanation in English, 4-6 paragraphs)
+- chat_response (natural architecture advice in English, 4-6 paragraphs)
 - architecture_recommendation (architecture, primary_provider, region, reasoning)
-- visualization_data (nodes + edges that can be rendered as a Mermaid architecture diagram)
+- visualization_data (nodes + edges for diagram)
 - cost_estimation (compute, storage, egress_bandwidth, public_ip, total_monthly_estimate)
 - deploybuddy_blueprint (full agents.md §4 schema)
 
@@ -671,6 +699,8 @@ HARD CONSTRAINTS:
 - target_ccu: {ur['target_ccu']} concurrent users
 - target_region: {ur['target_region']} (geography: {ur.get('target_user_geography', 'unspecified')})
 - service_type: {ur.get('service_type', [])}
+- target_provider: {ur.get('target_provider')}
+- project_name: {ur.get('project_name')}
 
 ## Repository (LOCKED)
 - detected_stack: {json.dumps(rc['detected_stack'])}
@@ -690,17 +720,19 @@ HARD CONSTRAINTS:
 ## Available Config Templates
 {cc['available_config_templates']}
 
+## Follow-up
+- previous_blueprint_ref: {cc['previous_blueprint_ref']}
+- delta: {json.dumps(cc['delta'], ensure_ascii=False)}
+
 # TASK
 Emit a Structured Response JSON only. Pick ONE architecture + provider.
-Use English for chat_response. 4-6 paragraphs, practical tone.
-The chat_response must explain the detected stack, target traffic, budget, geography, chosen provider, key trade-offs, and next steps before the Blueprint is shown by the application.
-Do not answer with generic cloud advice only; produce a concrete DeployBuddy architecture recommendation.
-Make visualization_data complete enough for the application to render a Mermaid diagram before the Blueprint JSON.
+Use English for chat_response. Explain the budget, geography, risks, and deployment next steps.
 """
 
     return {
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
+        "composed_context": cc,
         "schema_reference": "agents.md §4",
         "expected_output_shape": "5-field Structured Response",
     }
@@ -751,7 +783,8 @@ def _groq_available() -> bool:
 
 def _groq_skill_path() -> Path | None:
     """Resolve groq-llm-client from this repo first, then legacy Hermes path."""
-    candidates = []
+    here = Path(__file__).resolve()
+    candidates = [here.parent.parent / "skills/software-development/groq-llm-client/scripts"]
     try:
         candidates.append(Path(__file__).resolve().parents[2] / "groq-llm-client" / "scripts")
     except IndexError:
@@ -811,83 +844,55 @@ def _fireworks_llm_response(prompt: dict) -> dict:
                 del _sys.modules[module_name]
 
 
-def _hermes_available() -> bool:
-    """Heuristic — actual LLM call happens in chat, not standalone."""
-    return False  # Standalone script always uses mock (or Groq via --no-mock)
-
-
 def _mock_llm_response(prompt: dict) -> dict:
     """Deterministic mock that emits a valid Blueprint based on the prompt."""
-    # Extract from the user prompt text
-    text = prompt["user_prompt"]
+    cc = prompt["composed_context"]
+    rc = cc["repo_context"]
+    ur = cc["user_requirement"]
+    detected_stack = rc["detected_stack"]
+    target_region = ur["target_region"]
+    region_key = target_region.lower()
+    if region_key in {"asia", "asia-pacific", "apac", "southeast-asia", "south-east-asia", "indonesia"}:
+        region_key = "ap-southeast"
+    expected_budget = ur["expected_budget"]
+    target_ccu = ur["target_ccu"]
+    providers = cc["knowledge_base_slice"]["compatible_providers"]
+    target_provider = ur.get("target_provider") or ""
+    providers = sorted(providers, key=lambda item: item["provider"].casefold() != target_provider.casefold())
+    primary_provider = providers[0]["provider"]
 
-    # Stack — match JSON list with double-quoted strings
-    stack_match = re.search(r'detected_stack:\s*(\[\s*"[^]]+\])', text)
-    if stack_match:
-        try:
-            detected_stack = json.loads(stack_match.group(1))
-        except json.JSONDecodeError:
-            detected_stack = [s.strip().strip('"').strip("'") for s in stack_match.group(1).strip("[]").split(",") if s.strip()]
-    else:
-        detected_stack = ["unknown"]
-
-    # Region
-    region_match = re.search(r"target_region:\s*(\S+)", text)
-    target_region = region_match.group(1) if region_match else "us-east"
-
-    # Budget
-    budget_match = re.search(r"expected_budget:\s*USD\s*(\d+)", text)
-    expected_budget = int(budget_match.group(1)) if budget_match else 20
-
-    # CCU
-    ccu_match = re.search(r"target_ccu:\s*(\d+)", text)
-    target_ccu = int(ccu_match.group(1)) if ccu_match else 100
-
-    # Provider (pick first compatible)
-    prov_match = re.search(r'"provider":\s*"([^"]+)"', text)
-    primary_provider = prov_match.group(1) if prov_match else "Render"
-
-    # Architecture decision — Go frameworks imply golang runtime (long-running)
-    go_frameworks = {"gin", "echo", "fiber", "chi"}
-    has_go = "gin" in detected_stack or "echo" in detected_stack or "fiber" in detected_stack or "chi" in detected_stack
-    long_running = (
-        has_go
-        or bool(set(detected_stack) & {"golang", "spring-boot", "rails", "django", "websocket", "ml-inference", "ai-inference"})
-    )
+    long_running = bool(set(detected_stack) & LONG_RUNNING)
     if long_running:
         architecture = "container"
     else:
         architecture = "serverless" if expected_budget < 50 else "container"
 
-    # Unique blueprint_id (collision-safe)
-    ts = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')  # microsecond precision
-    suffix = ""
-    i = 1
-    while (BLUEPRINTS_DIR / f"bp_{ts}{suffix}.json").exists() if i > 1 else False:
-        suffix = f"-{i}"
-        i += 1
-    blueprint_id = f"bp_{ts}{suffix}"
-
-    # Reasoning — show actual stack names
-    stack_display = ", ".join(detected_stack[:3]) if detected_stack else "unknown"
-    if has_go and "golang" not in stack_display:
-        stack_display = f"Go ({stack_display})"
-
     # Region code
     region_map = {
-        "asia": "sin1", "asia-pacific": "sin1", "apac": "sin1",
-        "southeast-asia": "sin1", "south-east-asia": "sin1",
-        "ap-southeast": "sin1", "indonesia": "sin1",
-        "us-east": "iad1", "us-west": "sfo1",
+        "ap-southeast": "sin1", "us-east": "iad1", "us-west": "sfo1",
         "eu-west": "fra1", "ap-northeast": "hnd1",
     }
-    region_code = region_map.get(target_region.lower(), "iad1")
+    provider_regions = {
+        "Fly.io": {
+            "ap-southeast": "sin", "us-east": "iad", "us-west": "sjc",
+            "eu-west": "fra", "ap-northeast": "nrt",
+        },
+        "AWS ECS Fargate": {
+            "ap-southeast": "ap-southeast-1", "us-east": "us-east-1", "us-west": "us-west-2",
+            "eu-west": "eu-west-1", "ap-northeast": "ap-northeast-1",
+        },
+        "GCP Cloud Run": {
+            "ap-southeast": "asia-southeast1", "us-east": "us-east4", "us-west": "us-west1",
+            "eu-west": "europe-west1", "ap-northeast": "asia-northeast1",
+        },
+    }
+    region_code = provider_regions.get(primary_provider, region_map).get(region_key, target_region)
 
     # Build cost estimation
     compute = int(expected_budget * 0.4)
     storage = 0
     egress = 5
-    public_ip = 0 if primary_provider in ("Vercel", "Render", "Railway", "Cloudflare Pages+Workers") else 0
+    public_ip = 0
     database = 19 if any(db in detected_stack for db in ["postgresql", "mysql", "mongodb"]) else 0
     total = compute + storage + egress + public_ip + database
 
@@ -904,35 +909,45 @@ def _mock_llm_response(prompt: dict) -> dict:
     if not risk_notes:
         risk_notes = ["Standard provider limitations apply"]
 
-    # Provider comparison (5 entries)
+    # Keep comparison entries tied to the stack-compatible knowledge base.
     provider_comparison = [
-        {"provider": "Vercel", "price": total, "maintenance_effort": "low", "scalability": "high"},
-        {"provider": "Railway", "price": total + 5, "maintenance_effort": "low", "scalability": "high"},
-        {"provider": "Render", "price": total + 3, "maintenance_effort": "low", "scalability": "high"},
-        {"provider": "Fly.io", "price": max(0, total - 10), "maintenance_effort": "medium", "scalability": "high"},
-        {"provider": "Cloudflare Pages+Workers", "price": 0 if architecture == "serverless" else total + 2, "maintenance_effort": "low", "scalability": "medium"},
+        {
+            "provider": provider["provider"],
+            "price": total if index == 0 else provider["monthly_price_expected"],
+            "maintenance_effort": provider["maintenance_effort"],
+            "scalability": provider["scalability"],
+        }
+        for index, provider in enumerate(providers)
     ]
 
     # Reasoning
+    budget_status = (
+        f"Estimasi USD {total}/bulan melebihi budget USD {expected_budget}/bulan."
+        if total > expected_budget
+        else f"Estimasi USD {total}/bulan masuk budget USD {expected_budget}/bulan."
+    )
     reasoning = (
-        f"Based on the detected stack ({', '.join(detected_stack[:3])}), "
-        f"a {architecture} architecture on {primary_provider} in region {region_code} is the best fit. "
-        f"The USD {expected_budget}/month budget and {target_ccu} target CCU should fit this tier. "
-        f"The estimate includes compute, minimal storage, and standard egress."
+        f"Berdasarkan stack {', '.join(detected_stack[:3])} yang terdeteksi, "
+        f"arsitektur {architecture} di {primary_provider} region {region_code} paling sesuai. "
+        f"{budget_status} Target trafik: {target_ccu} CCU."
     )
 
     blueprint = {
-        "blueprint_id": blueprint_id,
+        "blueprint_id": _new_blueprint_id(),
         "repo_context": {
+            "repo_url": rc["repo_url"],
             "detected_stack": detected_stack,
-            "layers": ["frontend", "backend"] if architecture == "serverless" else ["frontend", "backend", "database"],
-            "architecture_pattern": "stateless" if architecture == "serverless" else "stateful",
+            "layers": rc["layers"],
+            "architecture_pattern": rc["architecture_pattern"],
         },
         "user_requirement": {
             "expected_budget": expected_budget,
             "target_ccu": target_ccu,
             "target_region": target_region,
-            "service_type": ["web_frontend", "backend"],
+            "service_type": ur["service_type"],
+            "target_user_geography": ur["target_user_geography"],
+            "target_provider": ur.get("target_provider"),
+            "project_name": ur.get("project_name"),
         },
         "recommendation": {
             "architecture": architecture,
@@ -944,13 +959,14 @@ def _mock_llm_response(prompt: dict) -> dict:
             "cpu": "0.5 vCPU (serverless burst)" if architecture == "serverless" else "1 vCPU shared",
             "ram": "1024 MB" if architecture == "serverless" else "512 MB",
             "storage": "negligible (stateless)" if architecture == "serverless" else "10 GB SSD",
-            "database": "Neon free 0.5 GB" if "postgresql" in detected_stack else "managed by provider",
+            "database": "managed database" if "database" in rc["layers"] else "not required",
         },
         "cost_estimation": {
             "compute": compute,
             "storage": storage,
             "egress_bandwidth": egress,
             "public_ip": public_ip,
+            "database": database,
             "total_monthly_estimate": total,
         },
         "provider_comparison": provider_comparison,
@@ -959,17 +975,19 @@ def _mock_llm_response(prompt: dict) -> dict:
         "requires_user_confirmation_for_auto_deploy": True,
     }
 
+    previous_budget = (cc["delta"] or {}).get("user_requirement", {}).get("expected_budget")
+    follow_up_note = (
+        f"Budget sebelumnya USD {previous_budget['from']}/bulan. "
+        if previous_budget else ""
+    )
     chat_response = (
-        f"Hi! I analyzed the repository and detected this stack: {', '.join(detected_stack)}.\n\n"
-        f"Given a ${expected_budget}/month budget, {target_ccu} concurrent users, and the target geography {target_region}, "
-        f"the main constraint is choosing a provider that keeps latency low while still being simple enough to operate.\n\n"
-        f"I recommend **{primary_provider}** with a **{architecture}** architecture in region {region_code}. "
-        f"This gives the application a practical path for production deployment without overcomplicating the initial infrastructure.\n\n"
-        f"The estimated cost is around **${total}/month**, including compute, storage, egress, and database needs. "
-        f"Key risk to keep in mind: {risk_notes[0] if risk_notes else 'no significant risk identified'}.\n\n"
-        f"The diagram section below shows the recommended request flow before the Blueprint JSON. "
-        f"Other suitable providers include: " + ", ".join(p["provider"] for p in provider_comparison[1:4]) + ".\n\n"
-        f"After you review the architecture, the generated DeployBuddy Blueprint can be used as the handoff contract for deployment."
+        f"Halo! Saya sudah menganalisis repo kamu dan menemukan stack: {', '.join(detected_stack)}.\n\n"
+        f"Berdasarkan budget ${expected_budget}/bulan, {target_ccu} pengguna bersamaan, dan target region {target_region}, "
+        f"saya merekomendasikan **{primary_provider}** dengan arsitektur **{architecture}** di region {region_code}.\n\n"
+        f"{follow_up_note}{budget_status} Rincian mencakup compute, storage, egress, IP publik, dan database. "
+        f"Ada beberapa risiko yang perlu kamu tahu: {risk_notes[0] if risk_notes else 'tidak ada risiko signifikan'}.\n\n"
+        f"Provider lain yang juga cocok: {', '.join(p['provider'] for p in provider_comparison[1:4])}.\n\n"
+        f"Blueprint sudah disimpan. Mau saya jelaskan lebih detail soal langkah deployment, atau langsung lanjut ke tim Deploy Agent?"
     )
 
     architecture_recommendation = {
@@ -979,19 +997,23 @@ def _mock_llm_response(prompt: dict) -> dict:
         "reasoning": reasoning,
     }
 
-    visualization_data = {
-        "nodes": [
-            {"id": "user", "label": "User (Indonesia)", "type": "client"},
-            {"id": "edge", "label": f"{primary_provider} Edge / CDN ({region_code})", "type": "edge"},
-            {"id": "app", "label": f"{architecture.title()} ({primary_provider})", "type": "compute"},
-            {"id": "db", "label": "Database (managed)", "type": "data"},
-        ],
-        "edges": [
-            {"from": "user", "to": "edge", "label": "HTTPS"},
-            {"from": "edge", "to": "app", "label": "proxy"},
-            {"from": "app", "to": "db", "label": "SQL/TLS"},
-        ],
+    nodes = [
+        {"id": "user", "label": f"User ({ur['target_user_geography']})", "type": "client"},
+        {"id": "edge", "label": f"{primary_provider} Edge / CDN ({region_code})", "type": "edge"},
+    ]
+    edges = [{"from": "user", "to": "edge", "label": "HTTPS"}]
+    layer_labels = {
+        "frontend": ("Frontend", "compute"), "backend": ("Backend", "compute"),
+        "database": ("Database (managed)", "data"), "worker": ("Worker", "compute"),
     }
+    upstream = "edge"
+    for layer in rc["layers"]:
+        label, node_type = layer_labels[layer]
+        nodes.append({"id": layer, "label": label, "type": node_type})
+        edges.append({"from": upstream, "to": layer, "label": "Connection" if layer == "database" else "Request"})
+        if layer in ("frontend", "backend"):
+            upstream = layer
+    visualization_data = {"nodes": nodes, "edges": edges}
 
     cost_estimation = blueprint["cost_estimation"]
 
@@ -1004,163 +1026,154 @@ def _mock_llm_response(prompt: dict) -> dict:
     }
 
 
-# === Step 5: blueprint-validator ===
-
-def validate_blueprint(blueprint: dict) -> dict:
-    """Per blueprint-validator skill spec — schema + 3 hard rules."""
-    findings: list[dict] = []
-
-    # Rule 1 (2a): detected_stack non-empty
-    stack = blueprint.get("repo_context", {}).get("detected_stack", [])
-    if not stack:
-        findings.append({
-            "severity": "FATAL", "code": "STACK_EMPTY",
-            "field": "repo_context.detected_stack",
-            "message": "Blueprint has empty detected_stack",
-            "remediation": "Run stack-detector first",
-        })
-
-    # Rule 2 (2b): architecture consistent with stack
-    arch = blueprint.get("recommendation", {}).get("architecture")
-    go_frameworks = {"gin", "echo", "fiber", "chi"}
-    has_go = any(fw in stack for fw in go_frameworks)
-    long_running_stacks = {"golang", "spring-boot", "rails", "django", "websocket", "ml-inference", "ai-inference"}
-    long_running = has_go or bool(set(stack) & long_running_stacks)
-    risk_notes = blueprint.get("risk_notes", [])
-    if long_running and arch == "serverless" and not any(
-        "timeout" in r.lower() or "limit" in r.lower() or "long" in r.lower() or "gpu" in r.lower() or "constraint" in r.lower() or "stateful" in r.lower()
-        for r in risk_notes
-    ):
-        findings.append({
-            "severity": "FATAL", "code": "INCONSISTENT_ARCH",
-            "field": "recommendation.architecture",
-            "message": f"Stack {stack} is long-running; serverless needs explicit risk note",
-            "remediation": "Switch to container, or add risk note about serverless limits",
-        })
-
-    # Rule 3 (2c): auto-deploy default
-    if blueprint.get("requires_user_confirmation_for_auto_deploy") is False:
-        findings.append({
-            "severity": "FATAL", "code": "AUTO_DEPLOY_UNCONFIRMED",
-            "field": "requires_user_confirmation_for_auto_deploy",
-            "message": "auto_deploy=false without user confirmation",
-            "remediation": "Set to true (default)",
-        })
-
-    # Schema: ≥5 providers
-    if len(blueprint.get("provider_comparison", [])) < 5:
-        findings.append({
-            "severity": "FATAL", "code": "TOO_FEW_PROVIDERS",
-            "field": "provider_comparison",
-            "message": f"Need ≥5 providers, got {len(blueprint.get('provider_comparison', []))}",
-            "remediation": "Add more providers to comparison",
-        })
-
-    # Sum check
-    ce = blueprint.get("cost_estimation", {})
-    components = (ce.get("compute", 0) + ce.get("storage", 0) + ce.get("egress_bandwidth", 0)
-                  + ce.get("public_ip", 0))
-    if "database" in ce:
-        components += ce["database"]
-    total = ce.get("total_monthly_estimate", 0)
-    if abs(components - total) > max(1, total * 0.1):
-        findings.append({
-            "severity": "WARN", "code": "COMPONENT_SUM_MISMATCH",
-            "field": "cost_estimation.total_monthly_estimate",
-            "message": f"Components sum {components} != total {total}",
-            "remediation": "Recompute total",
-        })
-
-    fatal = [f for f in findings if f["severity"] == "FATAL"]
-    return {
-        "validation_result": {
-            "status": "PASS" if not fatal else "FAIL",
-            "blueprint_id": blueprint.get("blueprint_id"),
-            "findings": findings,
-            "ready_for_deploy_agent": not fatal,
-            "canonicalized_blueprint": blueprint,
-        }
-    }
-
-
 # === Step 6: blueprint-persistence ===
 
-def save_blueprint(blueprint: dict, status: str = "final") -> dict:
-    """Per blueprint-persistence skill spec."""
+def _fingerprint(source: str) -> str:
+    github = re.fullmatch(r"(?:https?://(?:www\.)?github\.com/|git@github\.com:)([^/]+/[^/?#]+)/*",
+                          source, flags=re.IGNORECASE)
+    if github:
+        identity = "github:" + github.group(1).lower().removesuffix(".git")
+    else:
+        url = urlsplit(source) if "://" in source else None
+        if url and url.scheme != "file":
+            identity = source.rstrip("/")
+        else:
+            local_path = url2pathname(url.path) if url else source
+            if url and url.netloc not in ("", "localhost"):
+                local_path = f"//{url.netloc}/{local_path.lstrip('/')}"
+            identity = "local:" + os.path.normcase(str(Path(local_path).resolve()))
+    return "sha256:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _new_blueprint_id() -> str:
+    return f"bp_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid4().hex}"
+
+
+@contextmanager
+def _index_lock():
+    """Serialize writers without leaving a stale lock after a process exits."""
+    with (BLUEPRINTS_DIR / ".index.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _write_json(path: Path, value: dict) -> None:
+    temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temp_path.write_text(json.dumps(value, indent=2), encoding="utf-8")
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _read_index() -> dict:
+    path = BLUEPRINTS_DIR / "index.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"schema_version": 1, "last_updated": "", "blueprints": []}
+
+
+def _read_blueprint(entry: dict) -> dict | None:
+    bp_id = entry.get("blueprint_id")
+    if not isinstance(bp_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", bp_id):
+        return None
+    try:
+        envelope = json.loads((BLUEPRINTS_DIR / f"{bp_id}.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    if isinstance(envelope, dict) and isinstance(envelope.get("blueprint"), dict):
+        return envelope["blueprint"]
+    return None
+
+
+def _matches_repo(entry: dict, fingerprint: str) -> bool:
+    saved = entry.get("repo_fingerprint") or ""
+    if saved.startswith("sha256:"):
+        return saved == fingerprint
+    # Legacy fingerprints held only the stack, so require an explicit source in the file.
+    previous = _read_blueprint(entry)
+    context = previous.get("repo_context") if previous else None
+    source = context.get("repo_url") if isinstance(context, dict) else None
+    return isinstance(source, str) and bool(source) and _fingerprint(source) == fingerprint
+
+
+def save_blueprint(blueprint: dict, fingerprint: str, status: str = "final") -> dict:
+    """Store a Blueprint and update history as a serialized operation."""
     BLUEPRINTS_DIR.mkdir(parents=True, exist_ok=True)
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-    bid = blueprint.get("blueprint_id") or f"bp_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
-    blueprint["blueprint_id"] = bid
+    with _index_lock():
+        index = _read_index()
+        bid = blueprint.get("blueprint_id")
+        if (not isinstance(bid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", bid)
+                or (BLUEPRINTS_DIR / f"{bid}.json").exists()):
+            bid = _new_blueprint_id()
+        blueprint["blueprint_id"] = bid
+        file_path = BLUEPRINTS_DIR / f"{bid}.json"
+        now = datetime.now(timezone.utc).isoformat()
 
-    envelope = {
-        "_envelope": {
-            "schema_version": 1,
+        supersedes = None
+        if status == "final":
+            for entry in index["blueprints"]:
+                if entry.get("status") == "final" and _matches_repo(entry, fingerprint):
+                    entry["status"] = "superseded"
+                    entry["superseded_by"] = bid
+                    if supersedes is None:
+                        supersedes = entry["blueprint_id"]
+
+        envelope = {
+            "_envelope": {
+                "schema_version": 1,
+                "blueprint_id": bid,
+                "status": status,
+                "created_at": now,
+                "updated_at": now,
+                "validator_pass_count": 1 if status == "final" else 0,
+                "blueprint_version": 1,
+            },
+            "blueprint": blueprint,
+        }
+        index["blueprints"].insert(0, {
             "blueprint_id": bid,
             "status": status,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "validator_pass_count": 1 if status == "final" else 0,
-            "blueprint_version": 1,
-        },
-        "blueprint": blueprint,
-    }
+            "created_at": now,
+            "updated_at": now,
+            "repo_fingerprint": fingerprint,
+            "primary_provider": blueprint.get("recommendation", {}).get("primary_provider") if status == "final" else None,
+            "architecture": blueprint.get("recommendation", {}).get("architecture") if status == "final" else None,
+            "monthly_estimate": blueprint.get("cost_estimation", {}).get("total_monthly_estimate") if status == "final" else None,
+            "supersedes": supersedes,
+            "superseded_by": None,
+        })
+        index["last_updated"] = now
+        _write_json(file_path, envelope)
+        try:
+            _write_json(BLUEPRINTS_DIR / "index.json", index)
+        except OSError:
+            file_path.unlink(missing_ok=True)
+            raise
 
-    file_path = BLUEPRINTS_DIR / f"{bid}.json"
-    file_path.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
     _log(f"saved blueprint {bid} as {status} to {file_path}")
-
-    # Update index
-    index_path = BLUEPRINTS_DIR / "index.json"
-    if index_path.exists():
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-    else:
-        index = {"schema_version": 1, "last_updated": "", "blueprints": []}
-
-    # Superseed previous
-    fingerprint = _fingerprint(blueprint)
-    for entry in index["blueprints"]:
-        if entry.get("repo_fingerprint") == fingerprint and entry.get("status") == "final":
-            entry["status"] = "superseded"
-            entry["superseded_by"] = bid
-
-    new_entry = {
-        "blueprint_id": bid,
-        "status": status,
-        "created_at": envelope["_envelope"]["created_at"],
-        "updated_at": envelope["_envelope"]["updated_at"],
-        "repo_fingerprint": fingerprint,
-        "primary_provider": blueprint.get("recommendation", {}).get("primary_provider"),
-        "architecture": blueprint.get("recommendation", {}).get("architecture"),
-        "monthly_estimate": blueprint.get("cost_estimation", {}).get("total_monthly_estimate"),
-        "supersedes": None,
-        "superseded_by": None,
-    }
-    index["blueprints"].insert(0, new_entry)
-    index["last_updated"] = envelope["_envelope"]["created_at"]
-    index_path.write_text(json.dumps(index, indent=2), encoding="utf-8")
-
     return {"save_status": "ok", "blueprint_id": bid, "path": str(file_path)}
 
 
-def _fingerprint(blueprint: dict) -> str:
-    stack = sorted(blueprint.get("repo_context", {}).get("detected_stack", []))
-    return f"{'-'.join(stack)[:50]}"
-
-
-def load_latest_blueprint() -> dict | None:
-    """Load most recent final blueprint (for follow-up sessions)."""
-    index_path = BLUEPRINTS_DIR / "index.json"
-    if not index_path.exists():
-        return None
-    index = json.loads(index_path.read_text(encoding="utf-8"))
-    for entry in index.get("blueprints", []):
-        if entry.get("status") == "final":
-            bid = entry["blueprint_id"]
-            fp = BLUEPRINTS_DIR / f"{bid}.json"
-            if fp.exists():
-                envelope = json.loads(fp.read_text(encoding="utf-8"))
-                return envelope.get("blueprint")
+def load_latest_blueprint(fingerprint: str) -> dict | None:
+    """Load the latest usable final Blueprint for this repository."""
+    if BLUEPRINTS_DIR.is_dir():
+        with _index_lock():
+            for entry in _read_index().get("blueprints", []):
+                if entry.get("status") == "final" and _matches_repo(entry, fingerprint):
+                    blueprint = _read_blueprint(entry)
+                    if blueprint is not None:
+                        return blueprint
     return None
 
 
@@ -1173,7 +1186,6 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
     """
     user_prompt = user_prompt or (args.prompt or "halo").strip()
     _log(f"=== CHAT MODE ===")
-    _log(f"User prompt: {user_prompt}")
 
     provider = "mock"
     provider_errors = []
@@ -1387,92 +1399,101 @@ def classify_intent_rule_based(user_prompt: str) -> str:
 
 # === Orchestrator ===
 
-def _generate_deployment_spec(blueprint: dict) -> dict | None:
-    """Call deployment-executor skill to generate the executable spec."""
-    import subprocess
-    spec_script = Path.home() / "AppData/Local/hermes/profiles/amd/skills/software-development/deployment-executor/scripts/generate_spec.py"
-    if not spec_script.exists():
-        _log(f"deployment-executor not found at {spec_script}; skipping")
-        return None
-
-    # Write blueprint to temp file (generate_spec expects --blueprint path)
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as f:
-        json.dump({"_envelope": {"blueprint_id": blueprint.get("blueprint_id")}, "blueprint": blueprint}, f)
-        bp_tmp = f.name
-
-    try:
-        r = subprocess.run(
-            [sys.executable, str(spec_script), "--blueprint", bp_tmp, "--save", "--json"],
-            capture_output=True, text=True, timeout=15,
-        )
-        if r.returncode != 0:
-            _log(f"deployment-executor failed: {r.stderr[:200]}")
-            return None
-        spec = json.loads(r.stdout)
-        _log(f"deployment spec generated: {spec['deployment_executor_spec']['spec_id']}")
-        return spec
-    finally:
+def _generate_deployment_spec(blueprint_path: str) -> dict:
+    """Invoke the executor next to the runner or in its companion skill."""
+    script_dir = Path(__file__).resolve().parent
+    relative = Path("deployment-executor/scripts/generate_spec.py")
+    candidates = (
+        script_dir / "generate_spec.py",
+        script_dir.parent.parent / relative,
+        PROFILE_SKILLS / "software-development" / relative,
+    )
+    spec_script = next((path for path in candidates if path.is_file()), None)
+    if spec_script is None:
+        raise ValueError("Deployment executor generate_spec.py was not found")
+    result = subprocess.run(
+        [sys.executable, str(spec_script), "--blueprint", blueprint_path, "--save", "--json"],
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
+    if result.returncode:
         try:
-            Path(bp_tmp).unlink()
-        except OSError:
-            pass
+            message = json.loads(result.stdout).get("message")
+        except (ValueError, AttributeError):
+            message = None
+        raise ValueError(message or result.stderr.strip() or f"Deployment executor exited with {result.returncode}")
+    spec = json.loads(result.stdout)
+    _log(f"deployment spec generated: {spec['deployment_executor_spec']['spec_id']}")
+    return spec
 
 
 def run(repos: str | None, local: str | None, budget: int, ccu: int,
-        region: str, geography: str, service_type: str, provider: str, project: str,
-        follow_up: bool, use_mock: bool, auto_deploy: bool = False) -> dict:
+        region: str, geography: str, follow_up: bool, use_mock: bool, auto_deploy: bool = False,
+        service_type: str = "", provider: str = "", project: str = "") -> dict:
     """End-to-end Intel flow."""
-    cycle_count = 0
-    validator_findings = []
-    previous = load_latest_blueprint() if follow_up else None
-    if previous:
-        _log(f"loaded previous blueprint {previous.get('blueprint_id')} for follow-up")
+    if budget < 0 or ccu < 0:
+        raise ValueError("Budget and target CCU must be nonnegative")
+    if not region.strip():
+        raise ValueError("Target region must not be empty")
 
-    repo_root, is_temp = acquire_source(repos, local)
-    repo_context = detect_stack(repo_root)
-    repo_context["repo_url"] = repos or local
+    with acquire_source(repos, local) as repo_root:
+        repo_context = detect_stack(repo_root)
+        source = str(repo_root) if local else repos
+        repo_context["repo_url"] = source
     _log(f"detected stack: {repo_context['detected_stack']} (confidence: {repo_context['detection_confidence']})")
 
-    if repo_context.get("incomplete"):
-        _log(f"WARNING: RepoContext incomplete: {repo_context.get('missing_info_for')}")
-        if not repo_context.get("detected_stack"):
-            return {"error": "STACK_EMPTY", "message": "Repository has no recognizable manifest. Run stack-detector interactively."}
+    if not repo_context["detected_stack"]:
+        return {
+            "ok": False,
+            "error": "STACK_EMPTY",
+            "message": "Stack repo belum dikenali. Beri tahu framework yang dipakai atau lengkapi manifest repo.",
+        }
+    if repo_context["incomplete"]:
+        return {
+            "ok": False,
+            "error": "STACK_INCOMPLETE",
+            "message": "Info repo belum lengkap. Beri tahu database yang dipakai atau lengkapi manifest repo.",
+            "missing_info_for": repo_context["missing_info_for"],
+        }
+
+    fingerprint = _fingerprint(source)
+    previous = load_latest_blueprint(fingerprint) if follow_up else None
+    if previous:
+        _log(f"loaded previous blueprint {previous.get('blueprint_id')} for follow-up")
+    elif follow_up:
+        _log("no previous blueprint for this repository; starting a new recommendation")
 
     user_requirement = {
         "expected_budget": budget,
         "target_ccu": ccu,
         "target_region": region,
         "target_user_geography": geography,
-        "service_type": [service_type] if service_type else ["web_frontend", "backend"],
+        "service_type": [service_type] if service_type else None,
         "target_provider": provider if provider and provider != "auto" else None,
-        "project_name": project if project else None,
-        "traffic_tier": "low" if ccu < 50 else ("expected" if ccu < 500 else "high"),
+        "project_name": project or None,
     }
+    validator_findings = []
 
-    while cycle_count < MAX_CYCLES:
-        cycle_count += 1
+    for cycle_count in range(1, MAX_CYCLES + 1):
         _log(f"=== CYCLE {cycle_count} ===")
-
         composed = build_composed_context(repo_context, user_requirement, previous)
         if validator_findings:
             composed["composed_context"]["_retry_findings"] = validator_findings
-        prompt = compose_prompt(composed)
-        llm_response = call_llm(prompt, use_mock=use_mock)
+        llm_response = call_llm(compose_prompt(composed), use_mock=use_mock)
         blueprint = llm_response["deploybuddy_blueprint"]
-
-        validation = validate_blueprint(blueprint)
-        result = validation["validation_result"]
+        if isinstance(blueprint, dict) and isinstance(blueprint.get("repo_context"), dict):
+            blueprint["repo_context"]["repo_url"] = source
+        result = validate_blueprint(blueprint)["validation_result"]
         _log(f"validator: {result['status']} ({len(result['findings'])} findings)")
 
         if result["status"] == "PASS":
-            save = save_blueprint(result["canonicalized_blueprint"], status="final")
-            _log(f"SAVED: {save['blueprint_id']}")
+            save = save_blueprint(blueprint, fingerprint)
+            result["blueprint_id"] = save["blueprint_id"]
             out = {
                 "ok": True,
                 "cycle_count": cycle_count,
                 "blueprint_id": save["blueprint_id"],
-                "blueprint": result["canonicalized_blueprint"],
+                "blueprint": blueprint,
                 "chat_response": llm_response["chat_response"],
                 "architecture_recommendation": llm_response["architecture_recommendation"],
                 "visualization_data": llm_response["visualization_data"],
@@ -1480,41 +1501,36 @@ def run(repos: str | None, local: str | None, budget: int, ccu: int,
                 "validation": result,
                 "saved_to": save["path"],
             }
-            # Optional: generate deployment-executor spec if user requested
-            if use_mock and 'auto_deploy' in dir() and auto_deploy:
-                spec = _generate_deployment_spec(result["canonicalized_blueprint"])
-                if spec:
-                    out["deployment_spec"] = spec
+            if auto_deploy:
+                try:
+                    out["deployment_spec"] = _generate_deployment_spec(save["path"])
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    out.update(ok=False, error="DEPLOYMENT_SPEC_FAILED", message=str(exc))
             return out
-        else:
-            # Save as draft + retry
-            save_blueprint(blueprint, status="draft")
-            validator_findings = result["findings"]
-            fatal_codes = [f["code"] for f in result["findings"] if f["severity"] == "FATAL"]
-            _log(f"validator FAILED on cycle {cycle_count}: {fatal_codes}")
-            if cycle_count >= MAX_CYCLES:
-                return {
-                    "ok": False,
-                    "cycle_count": cycle_count,
-                    "error": "VALIDATOR_FAILED_TWICE",
-                    "message": "Blueprint failed validation after 2 cycles. Escalate to user.",
-                    "findings": result["findings"],
-                    "blueprint": blueprint,
-                }
 
-    if is_temp:
-        shutil.rmtree(repo_root.parent, ignore_errors=True)
-    return {"ok": False, "error": "UNEXPECTED"}
+        if isinstance(blueprint, dict):
+            save_blueprint(blueprint, fingerprint, status="draft")
+        validator_findings = result["findings"]
+        fatal_codes = [f["code"] for f in validator_findings if f["severity"] == "FATAL"]
+        _log(f"validator FAILED on cycle {cycle_count}: {fatal_codes}")
+
+    return {
+        "ok": False,
+        "cycle_count": cycle_count,
+        "error": "VALIDATOR_FAILED_TWICE",
+        "message": "Blueprint failed validation after 2 cycles. Escalate to user.",
+        "findings": validator_findings,
+        "blueprint": blueprint,
+    }
 
 
 def run_advisor(repos: str | None, local: str | None, budget: int, ccu: int,
                 region: str, geography: str, service_type: str, provider: str,
                 project: str, use_mock: bool) -> dict:
     """Architecture Advisor flow: analyze + recommend, but do not persist or return a Blueprint."""
-    repo_root, is_temp = acquire_source(repos, local)
-    try:
+    with acquire_source(repos, local) as repo_root:
         repo_context = detect_stack(repo_root)
-        repo_context["repo_url"] = repos or local
+        repo_context["repo_url"] = str(repo_root) if local else repos
         _log(f"advisor detected stack: {repo_context['detected_stack']} (confidence: {repo_context['detection_confidence']})")
 
         if repo_context.get("incomplete") and not repo_context.get("detected_stack"):
@@ -1568,9 +1584,6 @@ def run_advisor(repos: str | None, local: str | None, budget: int, ccu: int,
             "visualization_data": llm_response["visualization_data"],
             "cost_estimation": llm_response["cost_estimation"],
         }
-    finally:
-        if is_temp:
-            shutil.rmtree(repo_root.parent, ignore_errors=True)
 
 
 def make_advisor_safe_chat_response(chat_response: str) -> str:
@@ -1612,10 +1625,10 @@ def main() -> int:
     p.add_argument("--json", action="store_true", help="Output JSON only")
     args = p.parse_args()
 
-    if not args.repo and not args.local and args.mode == "deploy":
-        p.error("Either --repo URL or --local path is required for --mode deploy")
-
+    exit_code = 1
     try:
+        if args.repo:
+            _check_repo_url(args.repo)
         # Determine intent (chat vs deploy)
         if args.mode == "chat":
             result = _run_chat_mode(args)
@@ -1624,7 +1637,7 @@ def main() -> int:
             return 0 if result.get("ok") else 1
         elif args.mode == "advisor":
             if not args.repo and not args.local:
-                p.error("Either --repo URL or --local path is required for --mode advisor")
+                raise ValueError("Either --repo URL or --local path is required for --mode advisor")
             result = run_advisor(repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
                                  region=args.region, geography=args.geography,
                                  service_type=args.service_type, provider=args.provider, project=args.project,
@@ -1647,38 +1660,32 @@ def main() -> int:
                     user_prompt = f"deploy {args.local}"
             intent = classify_intent_rule_based(user_prompt)
             if intent == "chat":
-                _log(f"Intent detected: chat (user_prompt='{user_prompt}')")
+                _log("Intent detected: chat")
                 result = _run_chat_mode(args, user_prompt=user_prompt)
             else:
                 if not args.repo and not args.local:
-                    p.error("Either --repo URL or --local path is required for deploy intent")
-                _log(f"Intent detected: deploy (user_prompt='{user_prompt}')")
+                    raise ValueError("Either --repo URL or --local path is required for deploy intent")
+                _log("Intent detected: deploy")
                 result = run(repos=args.repo, local=args.local, budget=args.budget, ccu=args.ccu,
                              region=args.region, geography=args.geography,
                              service_type=args.service_type, provider=args.provider, project=args.project,
                              follow_up=args.follow_up, use_mock=not args.no_mock,
                              auto_deploy=args.auto_deploy)
-    except SourceAcquisitionError as error:
-        result = {
-            "ok": False,
-            "mode": args.mode,
-            "error": error.code,
-            "message": str(error),
-            "remediation": error.remediation,
-        }
-        if args.json:
-            print(json.dumps(result, indent=2))
-        else:
-            print(f"Repository analysis failed: {error}")
-            print(f"Remediation: {error.remediation}")
-        return 1
+    except SourceAcquisitionError as exc:
+        result = {"ok": False, "mode": args.mode, "error": exc.code, "message": str(exc),
+                  "remediation": exc.remediation}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        result = {"ok": False, "error": "FLOW_ERROR", "message": str(exc)}
+        exit_code = 2
     except Exception:
         traceback.print_exc()
-        return 2
+        result = {"ok": False, "error": "FLOW_ERROR", "message": "Intel flow failed unexpectedly"}
+        exit_code = 2
 
     if args.json:
         print(json.dumps(result, indent=2, default=str))
-        return 0 if result.get("ok") else 1
+    elif result.get("ok") and result.get("mode") == "advisor":
+        print(result["chat_response"])
     else:
         if result.get("ok"):
             print(f"\n{'='*70}")
@@ -1690,17 +1697,21 @@ def main() -> int:
             print(f"Region: {result['architecture_recommendation']['region']}")
             print(f"Monthly cost: ${result['cost_estimation']['total_monthly_estimate']}")
             print(f"Saved to: {result['saved_to']}")
+            if "deployment_spec" in result:
+                print(f"Deployment spec: {result['deployment_spec']['_save_result']['path']}")
             print(f"\nValidator: {result['validation']['status']} "
                   f"({len(result['validation']['findings'])} findings)")
         else:
             print(f"\n❌ FLOW FAILED")
             print(f"Error: {result.get('error')}")
             print(f"Message: {result.get('message')}")
+            if result.get("saved_to"):
+                print(f"Blueprint saved to: {result['saved_to']}")
             if result.get("findings"):
                 print("\nFindings:")
                 for f in result["findings"]:
                     print(f"  [{f['severity']}] {f['code']}: {f['message']}")
-        return 0 if result.get("ok") else 1
+    return 0 if result.get("ok") else exit_code
 
 
 if __name__ == "__main__":

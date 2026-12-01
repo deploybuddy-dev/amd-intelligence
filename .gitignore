@@ -15,6 +15,7 @@ __pycache__/
 Thumbs.db
 
 # DeployBuddy runtime (DO NOT COMMIT user data)
+.env
 .deploybuddy/
 *.deploybuddy.log
 

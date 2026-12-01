@@ -24,7 +24,11 @@ def load_orchestrator():
     )
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
-    spec.loader.exec_module(module)
+    sys.path.insert(0, str(ORCHESTRATOR_PATH.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
     return module
 
 
