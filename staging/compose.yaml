@@ -24,7 +24,7 @@ services:
 
   web:
     build:
-      context: https://github.com/deploybuddy-dev/deploybuddy-web.git#af50c9f3f31ac4b46a5ee82712f3629a5626df59
+      context: ../web
     environment:
       AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
       NEXT_PUBLIC_DEPLOYBUDDY_BACKEND_URL: http://localhost:${STAGING_API_PORT:-16767}

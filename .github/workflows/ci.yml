@@ -51,6 +51,12 @@ jobs:
           ref: 127afa179bb6f78e24d40d9501aeab31b1e005f1
           path: backend
           persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: deploybuddy-dev/deploybuddy-web
+          ref: af50c9f3f31ac4b46a5ee82712f3629a5626df59
+          path: web
+          persist-credentials: false
       - name: Start all four services
         env:
           STAGING_INTELLIGENCE_REF: ${{ github.head_ref }}
@@ -65,6 +71,7 @@ jobs:
             printf 'STAGING_POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)"
           } > "${RUNNER_TEMP}/deploybuddy-staging.env"
           sh staging/prepare-backend.sh backend
+          sh staging/prepare-web.sh web
           docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
             -f backend/compose.yaml -f staging/compose.yaml config --quiet
           docker compose --env-file "${RUNNER_TEMP}/deploybuddy-staging.env" \
@@ -73,6 +80,7 @@ jobs:
         run: |
           test "$(curl --fail --silent --show-error http://127.0.0.1:13000/ping)" = pong
           curl --fail --silent --show-error http://127.0.0.1:16767/health
+          python3 staging/smoke.py --env-file "${RUNNER_TEMP}/deploybuddy-staging.env"
       - name: Stop staging fixture
         if: always()
         run: |
