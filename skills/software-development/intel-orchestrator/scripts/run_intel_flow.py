@@ -789,8 +789,7 @@ class GeminiAdvisorError(RuntimeError):
     """Gemini could not return a usable Advisor response."""
 
 
-def _gemini_advisor_response(prompt: dict) -> dict:
-    """Request the Advisor JSON response from Google's OpenAI-compatible API."""
+def _gemini_completion(system_prompt: str, user_prompt: str, *, json_output: bool):
     from openai import APIError, OpenAI
 
     client = OpenAI(
@@ -804,10 +803,10 @@ def _gemini_advisor_response(prompt: dict) -> dict:
         response = client.chat.completions.create(
             model=model,
             messages=[
-                {"role": "system", "content": prompt["system_prompt"]},
-                {"role": "user", "content": prompt["user_prompt"]},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
             ],
-            response_format={"type": "json_object"},
+            **({"response_format": {"type": "json_object"}} if json_output else {}),
             max_tokens=4096,
         )
     except APIError as exc:
@@ -816,6 +815,11 @@ def _gemini_advisor_response(prompt: dict) -> dict:
         raise GeminiAdvisorError(f"Gemini request failed ({detail})") from exc
     if not response.choices or not response.id or not response.model:
         raise GeminiAdvisorError("Gemini returned incomplete response metadata")
+    return response
+
+
+def _gemini_advisor_response(prompt: dict) -> dict:
+    response = _gemini_completion(prompt["system_prompt"], prompt["user_prompt"], json_output=True)
     try:
         result = json.loads(response.choices[0].message.content or "")
     except ValueError as exc:
@@ -1271,7 +1275,19 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
     )
 
     response = None
-    if _fireworks_available():
+    metadata = {}
+    if os.environ.get("GEMINI_API_KEY", "").strip():
+        try:
+            completion = _gemini_completion(system_prompt, user_prompt, json_output=False)
+            answer = completion.choices[0].message.content
+            if not answer or not answer.strip():
+                raise GeminiAdvisorError("Gemini returned an empty answer")
+            response = answer
+            provider = "gemini"
+            metadata = {"model": completion.model, "llm_response_id": completion.id}
+        except GeminiAdvisorError as error:
+            provider_errors.append(str(error))
+    if response is None and _fireworks_available():
         try:
             import sys as _sys
             llm_skill = _groq_skill_path()
@@ -1291,7 +1307,7 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
         finally:
             if "fireworks_client" in _sys.modules:
                 del _sys.modules["fireworks_client"]
-    else:
+    elif response is None:
         provider_errors.append("Fireworks: FIREWORKS_API_KEY not set")
 
     if response is None and _groq_available():
@@ -1350,6 +1366,7 @@ def _run_chat_mode(args, user_prompt: str = "") -> dict:
         "provider": provider,
         "user_prompt": user_prompt,
         "response": response,
+        **metadata,
     }
     if provider_errors:
         result["fallback_reason"] = " | ".join(provider_errors)
