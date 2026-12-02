@@ -2,7 +2,7 @@
 set -eu
 
 web=${1:?Usage: prepare-web.sh path-to-web-checkout}
-expected=af50c9f3f31ac4b46a5ee82712f3629a5626df59
+expected=${DEPLOYBUDDY_WEB_COMMIT:-af50c9f3f31ac4b46a5ee82712f3629a5626df59}
 actual=$(git -C "$web" rev-parse HEAD)
 if [ "$actual" != "$expected" ]; then
   printf 'Staging expects web commit %s. Found %s.\n' "$expected" "$actual" >&2
